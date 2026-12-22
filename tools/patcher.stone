@@ -1,0 +1,903 @@
+// ============================================================================
+// stone-patch — Standalone Binary Patcher, Hex Dumper, Pattern Finder & PE
+//               Inspector written 100% in Stone!
+// ============================================================================
+// Build: ..\stone.exe build patcher.stone stone-patch.exe
+//
+// Usage:
+//   stone-patch info  <file>                     File size, FNV-1a hash & PE header info
+//   stone-patch dump  <file> <offset> <len>      Hex + ASCII dump at offset (dec or 0xHEX)
+//   stone-patch find  <file> <hex_pattern>       Find all byte offsets matching hex pattern
+//   stone-patch patch <file> <offset> <hex_bytes> In-place binary patch at offset
+// ============================================================================
+
+// --- Global State in Stone RAM (0x0000 .. 0x0FFF) ---
+const V_ARG_CNT    = 0x0000
+const V_FILE_LEN   = 0x0008
+const V_HANDLE     = 0x0010
+const V_IO_TMP     = 0x0018
+const V_PAT_LEN    = 0x0020
+const V_OFFSET     = 0x0028
+const V_DUMP_LEN   = 0x0030
+const V_MATCH_CNT  = 0x0038
+const V_PE_OFF     = 0x0040
+
+// --- Buffers ---
+const ARG0         = 0x001000
+const ARG1         = 0x001200
+const ARG2         = 0x001400
+const ARG3         = 0x001600
+const ARG4         = 0x001800
+const PAT_BUF      = 0x002000      // up to 256-byte hex pattern / patch payload
+
+// --- Main File Arena (3 MiB: 0x040000 .. 0x33FFFF) ---
+const FILE_BUF     = 0x040000
+const FILE_MAX     = 0x300000
+
+// --- Win32 KERNEL32 IAT Slots ---
+const SYS_WRITE_FILE   = 2
+const SYS_READ_FILE    = 3
+const SYS_CREATE_FILE  = 4
+const SYS_CLOSE_HANDLE = 5
+const SYS_GET_CMD_LINE = 6
+
+org 0x8000
+
+data STR_USAGE = "stone-patch v1.0 - Native Binary Patcher & PE Inspector (written 100% in Stone)\n\nUsage:\n  stone-patch info  <file>                      Size, FNV-1a 64-bit hash & PE info\n  stone-patch dump  <file> <offset> <len>       Hex + ASCII dump (dec or 0xHEX)\n  stone-patch find  <file> <hex_pattern>        Find all offsets of hex pattern\n  stone-patch patch <file> <offset> <hex_bytes> Patch raw hex bytes in-place\n"
+
+data CMD_INFO   = "info"
+data CMD_DUMP   = "dump"
+data CMD_FIND   = "find"
+data CMD_PATCH  = "patch"
+
+data ERR_OPEN   = "Error: could not open file: "
+data ERR_WRITE  = "Error: could not write file: "
+data ERR_HEX    = "Error: invalid hex byte sequence (must be even number of 0-9/A-F digits)\n"
+data ERR_RANGE  = "Error: offset/length exceeds file size\n"
+data ERR_NUM    = "Error: invalid number: "
+
+data LBL_FILE   = "File        : "
+data LBL_SIZE   = "Size        : "
+data LBL_BYTES  = " bytes\n"
+data LBL_HASH   = "FNV-1a 64   : "
+data LBL_FORMAT = "Format      : "
+data FMT_PE     = "Windows PE Executable\n"
+data FMT_RAW    = "Raw Binary / Data\n"
+data LBL_ARCH   = "Machine     : "
+data ARCH_X64   = "x86-64 (AMD64)\n"
+data ARCH_X86   = "x86 (i386)\n"
+data ARCH_OTH   = "Other\n"
+data LBL_SECS   = "Sections    : "
+data LBL_ENTRY  = "EntryPoint  : "
+data LBL_SUBSYS = "Subsystem   : "
+data SUB_CUI    = "Windows Console (CUI)\n"
+data SUB_GUI    = "Windows GUI\n"
+
+data STR_MATCH  = "Match #"
+data STR_AT     = " at "
+data STR_TOTAL  = "Total matches: "
+data STR_BEFORE = "Before : "
+data STR_AFTER  = "After  : "
+data STR_DONE   = "Patched "
+data STR_BYTES_AT = " bytes at "
+
+// ============================================================================
+// ENTRY POINT
+// ============================================================================
+_main:
+    call parse_args
+    load r0, [V_ARG_CNT]
+    cmp r0, 3
+    jl show_usage
+
+    set r0, ARG1
+    set r1, CMD_INFO
+    call str_eq
+    cmp r0, 1
+    je do_info
+
+    set r0, ARG1
+    set r1, CMD_DUMP
+    call str_eq
+    cmp r0, 1
+    je do_dump
+
+    set r0, ARG1
+    set r1, CMD_FIND
+    call str_eq
+    cmp r0, 1
+    je do_find
+
+    set r0, ARG1
+    set r1, CMD_PATCH
+    call str_eq
+    cmp r0, 1
+    je do_patch
+
+show_usage:
+    prints STR_USAGE
+    halt 0
+
+// ============================================================================
+// COMMAND 1: `info <file>`
+// ============================================================================
+do_info:
+    call read_file_arg2
+
+    prints LBL_FILE
+    prints ARG2
+    putc '\n'
+
+    prints LBL_SIZE
+    load r0, [V_FILE_LEN]
+    printn r0
+    prints LBL_BYTES
+
+    // Compute 64-bit FNV-1a checksum over entire file!
+    set r0, -3750763034362895579 // 0xCBF29CE484222325
+    set r1, FILE_BUF
+    load r2, [V_FILE_LEN]
+info_fnv:
+    cmp r2, 0
+    jle info_fnv_done
+    loadb r3, [r1]
+    xor r0, r3
+    mul r0, 1099511628211
+    inc r1
+    dec r2
+    jmp info_fnv
+info_fnv_done:
+    prints LBL_HASH
+    printx r0
+
+    // Detect MZ + PE\0\0 header
+    prints LBL_FORMAT
+    load r0, [V_FILE_LEN]
+    cmp r0, 0x40
+    jl info_raw
+    loadb r1, [FILE_BUF + 0]
+    cmp r1, 'M'
+    jne info_raw
+    loadb r1, [FILE_BUF + 1]
+    cmp r1, 'Z'
+    jne info_raw
+    loadd r2, [FILE_BUF + 0x3C]  // e_lfanew
+    mov r3, r2
+    add r3, 0x70
+    cmp r3, r0
+    jg info_raw
+    mov r4, FILE_BUF
+    add r4, r2
+    loadb r1, [r4 + 0]
+    cmp r1, 'P'
+    jne info_raw
+    loadb r1, [r4 + 1]
+    cmp r1, 'E'
+    jne info_raw
+    loadb r1, [r4 + 2]
+    cmp r1, 0
+    jne info_raw
+    loadb r1, [r4 + 3]
+    cmp r1, 0
+    jne info_raw
+
+    // Valid PE header found!
+    prints FMT_PE
+    prints LBL_ARCH
+    loadd r5, [r4 + 4]           // Machine (low 16 bits)
+    and r5, 0xFFFF
+    cmp r5, 0x8664
+    je info_x64
+    cmp r5, 0x014C
+    je info_x86
+    prints ARCH_OTH
+    jmp info_secs
+info_x64:
+    prints ARCH_X64
+    jmp info_secs
+info_x86:
+    prints ARCH_X86
+info_secs:
+    prints LBL_SECS
+    loadd r5, [r4 + 6]           // NumberOfSections (low 16 bits)
+    and r5, 0xFFFF
+    print r5
+
+    prints LBL_ENTRY
+    loadd r5, [r4 + 40]          // AddressOfEntryPoint (OptionalHeader + 16 = PE + 24 + 16 = PE + 40)
+    printx r5
+
+    prints LBL_SUBSYS
+    loadd r5, [r4 + 92]          // Subsystem (PE + 24 + 68 = PE + 92)
+    and r5, 0xFFFF
+    cmp r5, 3
+    je info_cui
+    cmp r5, 2
+    je info_gui
+    print r5
+    halt 0
+info_cui:
+    prints SUB_CUI
+    halt 0
+info_gui:
+    prints SUB_GUI
+    halt 0
+
+info_raw:
+    prints FMT_RAW
+    halt 0
+
+// ============================================================================
+// COMMAND 2: `dump <file> <offset> <len>`
+// ============================================================================
+do_dump:
+    load r0, [V_ARG_CNT]
+    cmp r0, 5
+    jl show_usage
+    call read_file_arg2
+
+    set r0, ARG3
+    call parse_uint
+    store [V_OFFSET], r0
+
+    set r0, ARG4
+    call parse_uint
+    store [V_DUMP_LEN], r0
+
+    load r1, [V_OFFSET]
+    load r2, [V_FILE_LEN]
+    cmp r1, r2
+    jge err_out_of_range
+
+    // Clamp length if offset + len > file_len
+    mov r3, r1
+    add r3, r0
+    cmp r3, r2
+    jle dump_go
+    mov r0, r2
+    sub r0, r1
+    store [V_DUMP_LEN], r0
+
+dump_go:
+    load r0, [V_OFFSET]
+    load r1, [V_DUMP_LEN]
+    call hexdump_file
+    halt 0
+
+// ============================================================================
+// COMMAND 3: `find <file> <hex_pattern>`
+// ============================================================================
+do_find:
+    load r0, [V_ARG_CNT]
+    cmp r0, 4
+    jl show_usage
+    call read_file_arg2
+
+    set r0, ARG3
+    call parse_hex_bytes
+
+    load r0, [V_FILE_LEN]
+    load r1, [V_PAT_LEN]
+    cmp r1, r0
+    jg find_done
+
+    sub r0, r1                   // max start offset = file_len - pat_len
+    set r2, 0                    // current file offset
+    store [V_MATCH_CNT], 0
+
+find_outer:
+    cmp r2, r0
+    jg find_done
+    set r3, 0                    // pattern index
+find_inner:
+    cmp r3, r1
+    jge find_hit
+    mov r4, FILE_BUF
+    add r4, r2
+    add r4, r3
+    loadb r5, [r4]
+    mov r6, PAT_BUF
+    add r6, r3
+    loadb r7, [r6]
+    cmp r5, r7
+    jne find_next
+    inc r3
+    jmp find_inner
+
+find_hit:
+    load r4, [V_MATCH_CNT]
+    inc r4
+    store [V_MATCH_CNT], r4
+    prints STR_MATCH
+    printn r4
+    prints STR_AT
+    putc '0'
+    putc 'x'
+    push r0
+    mov r0, r2
+    call print_hex32
+    pop r0
+    putc ' '
+    putc '('
+    printn r2
+    putc ')'
+    putc '\n'
+
+find_next:
+    inc r2
+    jmp find_outer
+
+find_done:
+    prints STR_TOTAL
+    load r0, [V_MATCH_CNT]
+    print r0
+    halt 0
+
+// ============================================================================
+// COMMAND 4: `patch <file> <offset> <hex_bytes>`
+// ============================================================================
+do_patch:
+    load r0, [V_ARG_CNT]
+    cmp r0, 5
+    jl show_usage
+    call read_file_arg2
+
+    set r0, ARG3
+    call parse_uint
+    store [V_OFFSET], r0
+
+    set r0, ARG4
+    call parse_hex_bytes
+
+    // Bounds check: offset + pat_len <= file_len
+    load r0, [V_OFFSET]
+    load r1, [V_PAT_LEN]
+    add r0, r1
+    load r2, [V_FILE_LEN]
+    cmp r0, r2
+    jg err_out_of_range
+
+    // Print "Before : XX XX ..."
+    prints STR_BEFORE
+    load r0, [V_OFFSET]
+    add r0, FILE_BUF
+    load r1, [V_PAT_LEN]
+    call print_hex_row
+
+    // Apply patch bytes into FILE_BUF at V_OFFSET
+    load r0, [V_OFFSET]
+    add r0, FILE_BUF
+    set r1, PAT_BUF
+    load r2, [V_PAT_LEN]
+patch_cp:
+    cmp r2, 0
+    jle patch_cp_done
+    loadb r3, [r1]
+    storeb [r0], r3
+    inc r0
+    inc r1
+    dec r2
+    jmp patch_cp
+patch_cp_done:
+
+    // Print "After  : XX XX ..."
+    prints STR_AFTER
+    load r0, [V_OFFSET]
+    add r0, FILE_BUF
+    load r1, [V_PAT_LEN]
+    call print_hex_row
+
+    // Write patched FILE_BUF back to ARG2
+    call write_file_arg2
+
+    prints STR_DONE
+    load r0, [V_PAT_LEN]
+    printn r0
+    prints STR_BYTES_AT
+    load r0, [V_OFFSET]
+    printx r0
+    halt 0
+
+err_out_of_range:
+    prints ERR_RANGE
+    halt 1
+
+// ============================================================================
+// CLI PARSER (up to 5 arguments: ARG0..ARG4)
+// ============================================================================
+parse_args:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    sys SYS_GET_CMD_LINE
+    mov r1, r0
+    set r2, 0
+    set r3, ARG0
+pa_next:
+    peekb r4, r1
+    cmp r4, 0
+    je pa_done
+    cmp r4, ' '
+    je pa_ws
+    cmp r4, '\t'
+    je pa_ws
+    jmp pa_tok
+pa_ws:
+    inc r1
+    jmp pa_next
+pa_tok:
+    cmp r2, 5
+    jge pa_done
+    mov r5, r3
+    cmp r4, '"'
+    je pa_quoted
+pa_unq:
+    peekb r4, r1
+    cmp r4, 0
+    je pa_end
+    cmp r4, ' '
+    je pa_end
+    cmp r4, '\t'
+    je pa_end
+    storeb [r5], r4
+    inc r5
+    inc r1
+    jmp pa_unq
+pa_quoted:
+    inc r1
+pa_qloop:
+    peekb r4, r1
+    cmp r4, 0
+    je pa_end
+    cmp r4, '"'
+    je pa_qend
+    storeb [r5], r4
+    inc r5
+    inc r1
+    jmp pa_qloop
+pa_qend:
+    inc r1
+pa_end:
+    storeb [r5], 0
+    inc r2
+    add r3, 0x200
+    jmp pa_next
+pa_done:
+    store [V_ARG_CNT], r2
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// FILE READ / WRITE
+// ============================================================================
+read_file_arg2:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    ptr r0, [ARG2]
+    set r1, 0x80000000
+    set r2, 1
+    set r3, 0
+    set r4, 3
+    set r5, 0x80
+    set r6, 0
+    sys SYS_CREATE_FILE
+    cmp r0, -1
+    jne rf_ok
+    prints ERR_OPEN
+    prints ARG2
+    putc '\n'
+    halt 1
+rf_ok:
+    store [V_HANDLE], r0
+    ptr r1, [FILE_BUF]
+    set r2, FILE_MAX
+    ptr r3, [V_IO_TMP]
+    set r4, 0
+    sys SYS_READ_FILE
+    loadd r1, [V_IO_TMP]
+    store [V_FILE_LEN], r1
+    load r0, [V_HANDLE]
+    sys SYS_CLOSE_HANDLE
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+write_file_arg2:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    ptr r0, [ARG2]
+    set r1, 0x40000000
+    set r2, 0
+    set r3, 0
+    set r4, 2
+    set r5, 0x80
+    set r6, 0
+    sys SYS_CREATE_FILE
+    cmp r0, -1
+    jne wf_ok
+    prints ERR_WRITE
+    prints ARG2
+    putc '\n'
+    halt 1
+wf_ok:
+    store [V_HANDLE], r0
+    ptr r1, [FILE_BUF]
+    load r2, [V_FILE_LEN]
+    ptr r3, [V_IO_TMP]
+    set r4, 0
+    sys SYS_WRITE_FILE
+    load r0, [V_HANDLE]
+    sys SYS_CLOSE_HANDLE
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// STRING, HEX & NUMBER HELPERS
+// ============================================================================
+str_eq:
+    push r1
+    push r2
+    push r3
+se_lp:
+    loadb r2, [r0]
+    loadb r3, [r1]
+    cmp r2, r3
+    jne se_no
+    cmp r2, 0
+    je se_yes
+    inc r0
+    inc r1
+    jmp se_lp
+se_yes:
+    set r0, 1
+    pop r3
+    pop r2
+    pop r1
+    ret
+se_no:
+    set r0, 0
+    pop r3
+    pop r2
+    pop r1
+    ret
+
+// hex_val(r0 = ascii) -> r0 (0..15 or -1)
+hex_val:
+    cmp r0, '0'
+    jl hv_bad
+    cmp r0, '9'
+    jle hv_09
+    cmp r0, 'a'
+    jl hv_up
+    cmp r0, 'f'
+    jg hv_bad
+    sub r0, 'a'
+    add r0, 10
+    ret
+hv_up:
+    cmp r0, 'A'
+    jl hv_bad
+    cmp r0, 'F'
+    jg hv_bad
+    sub r0, 'A'
+    add r0, 10
+    ret
+hv_09:
+    sub r0, '0'
+    ret
+hv_bad:
+    set r0, -1
+    ret
+
+// parse_uint(r0 = zstr) -> r0 = u64 (supports decimal or 0xHEX)
+parse_uint:
+    push r1
+    push r2
+    push r3
+    mov r1, r0
+    loadb r2, [r1]
+    cmp r2, 0
+    je pu_err
+    cmp r2, '0'
+    jne pu_dec
+    loadb r2, [r1 + 1]
+    cmp r2, 'x'
+    je pu_hex
+    cmp r2, 'X'
+    je pu_hex
+pu_dec:
+    set r3, 0
+pu_dec_lp:
+    loadb r2, [r1]
+    cmp r2, 0
+    je pu_ok
+    cmp r2, '0'
+    jl pu_err
+    cmp r2, '9'
+    jg pu_err
+    sub r2, '0'
+    mul r3, 10
+    add r3, r2
+    inc r1
+    jmp pu_dec_lp
+pu_hex:
+    add r1, 2
+    loadb r2, [r1]
+    cmp r2, 0
+    je pu_err
+    set r3, 0
+pu_hex_lp:
+    loadb r2, [r1]
+    cmp r2, 0
+    je pu_ok
+    push r0
+    mov r0, r2
+    call hex_val
+    mov r2, r0
+    pop r0
+    cmp r2, 0
+    jl pu_err
+    shl r3, 4
+    or r3, r2
+    inc r1
+    jmp pu_hex_lp
+pu_ok:
+    mov r0, r3
+    pop r3
+    pop r2
+    pop r1
+    ret
+pu_err:
+    prints ERR_NUM
+    prints r0
+    putc '\n'
+    halt 1
+
+// parse_hex_bytes(r0 = zstr) -> fills PAT_BUF and V_PAT_LEN
+parse_hex_bytes:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    mov r1, r0
+    set r2, PAT_BUF
+    set r3, 0              // count
+phb_lp:
+    loadb r0, [r1]
+    cmp r0, 0
+    je phb_done
+    cmp r0, ' '
+    je phb_skip
+    cmp r0, '-'
+    je phb_skip
+    call hex_val
+    cmp r0, 0
+    jl phb_err
+    mov r4, r0
+    shl r4, 4
+    inc r1
+    loadb r0, [r1]
+    cmp r0, 0
+    je phb_err
+    call hex_val
+    cmp r0, 0
+    jl phb_err
+    or r4, r0
+    storeb [r2], r4
+    inc r2
+    inc r3
+    inc r1
+    jmp phb_lp
+phb_skip:
+    inc r1
+    jmp phb_lp
+phb_done:
+    cmp r3, 0
+    je phb_err
+    store [V_PAT_LEN], r3
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+phb_err:
+    prints ERR_HEX
+    halt 1
+
+// Hex printing helpers
+print_nib:
+    push r0
+    and r0, 0x0F
+    cmp r0, 10
+    jl pn_d
+    add r0, 7
+pn_d:
+    add r0, '0'
+    putc r0
+    pop r0
+    ret
+
+print_hex8:
+    push r0
+    push r1
+    mov r1, r0
+    shr r0, 4
+    call print_nib
+    mov r0, r1
+    call print_nib
+    pop r1
+    pop r0
+    ret
+
+print_hex32:
+    push r0
+    push r1
+    mov r1, r0
+    mov r0, r1
+    shr r0, 28
+    call print_nib
+    mov r0, r1
+    shr r0, 24
+    call print_nib
+    mov r0, r1
+    shr r0, 20
+    call print_nib
+    mov r0, r1
+    shr r0, 16
+    call print_nib
+    mov r0, r1
+    shr r0, 12
+    call print_nib
+    mov r0, r1
+    shr r0, 8
+    call print_nib
+    mov r0, r1
+    shr r0, 4
+    call print_nib
+    mov r0, r1
+    call print_nib
+    pop r1
+    pop r0
+    ret
+
+// print_hex_row(r0 = ram_ptr, r1 = len)
+print_hex_row:
+    push r0
+    push r1
+    push r2
+phr_lp:
+    cmp r1, 0
+    jle phr_done
+    loadb r2, [r0]
+    push r0
+    mov r0, r2
+    call print_hex8
+    pop r0
+    putc ' '
+    inc r0
+    dec r1
+    jmp phr_lp
+phr_done:
+    putc '\n'
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// hexdump_file(r0 = file_offset, r1 = byte_len)
+hexdump_file:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+
+    mov r2, r0             // cur file offset
+    mov r3, r0
+    add r3, r1             // end file offset
+hdf_row:
+    cmp r2, r3
+    jge hdf_done
+
+    mov r0, r2
+    call print_hex32
+    putc ':'
+    putc ' '
+
+    set r4, 0
+hdf_hex:
+    cmp r4, 16
+    jge hdf_asc_s
+    mov r5, r2
+    add r5, r4
+    cmp r5, r3
+    jge hdf_pad
+    mov r6, FILE_BUF
+    add r6, r5
+    loadb r0, [r6]
+    call print_hex8
+    putc ' '
+    jmp hdf_mid
+hdf_pad:
+    putc ' '
+    putc ' '
+    putc ' '
+hdf_mid:
+    cmp r4, 7
+    jne hdf_hn
+    putc ' '
+hdf_hn:
+    inc r4
+    jmp hdf_hex
+
+hdf_asc_s:
+    putc '|'
+    set r4, 0
+hdf_asc:
+    cmp r4, 16
+    jge hdf_end
+    mov r5, r2
+    add r5, r4
+    cmp r5, r3
+    jge hdf_end
+    mov r6, FILE_BUF
+    add r6, r5
+    loadb r0, [r6]
+    cmp r0, 0x20
+    jl hdf_dot
+    cmp r0, 0x7E
+    jg hdf_dot
+    putc r0
+    jmp hdf_an
+hdf_dot:
+    putc '.'
+hdf_an:
+    inc r4
+    jmp hdf_asc
+hdf_end:
+    putc '|'
+    putc '\n'
+    add r2, 16
+    jmp hdf_row
+hdf_done:
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret

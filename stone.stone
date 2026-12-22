@@ -1,0 +1,6325 @@
+// ============================================================================
+// STONE — Self-Hosting Native x86-64 Direct-to-Binary Programming Language
+// ============================================================================
+// This file IS the Stone compiler, binary inspector, PE64 .exe builder, and
+// native in-RAM JIT runner — written 100% in Stone itself!
+//
+// Commands:
+//   stone run <file.stone>              Translate to binary in RAM & execute
+//   stone build <file.stone> <out.exe>  Compile to standalone Windows .exe
+//   stone bin <file.stone> <out.bin>    Emit raw x86-64 machine-code binary
+//   stone inspect <file.stone>          Show 1-to-1 hex & binary translation
+//   stone <file.stone>                  Shortcut for `stone run <file.stone>`
+// ============================================================================
+
+// --- Global Compiler Variables in Stone RAM (0x0000 .. 0x0FFF) ---
+const V_MODE            = 0x0000
+const V_PASS            = 0x0008
+const V_SRC_LEN         = 0x0010
+const V_SRC_POS         = 0x0018
+const V_LINE_NUM        = 0x0020
+const V_CODE_LEN        = 0x0028
+const V_DATA_ORG        = 0x0030
+const V_DATA_BLOB_LEN   = 0x0038
+const V_LABEL_CNT       = 0x0040
+const V_CONST_CNT       = 0x0048
+const V_STATIC_PATCH    = 0x0050
+const V_INSPECT         = 0x0058
+const V_LINE_CODE_START = 0x0060
+const V_RAW_LINE_START  = 0x0068
+const V_RAW_LINE_LEN    = 0x0070
+const V_USER_CODE_START = 0x0078
+const V_USER_CODE_END   = 0x0080
+const V_INSTR_CNT       = 0x0088
+const V_IO_TEMP         = 0x0090
+const V_FILE_HANDLE     = 0x0098
+const V_PE_LEN          = 0x00A0
+const V_MEM_KIND        = 0x00A8
+const V_MEM_BASE        = 0x00B0
+const V_MEM_VAL         = 0x00B8
+const V_OP_CNT          = 0x00C0
+const V_OP0_PTR         = 0x00C8
+const V_OP0_LEN         = 0x00D0
+const V_OP1_PTR         = 0x00D8
+const V_OP1_LEN         = 0x00E0
+const V_OP2_PTR         = 0x00E8
+const V_OP2_LEN         = 0x00F0
+const V_MN_LEN          = 0x00F8
+const V_REST_PTR        = 0x0100
+const V_REST_LEN        = 0x0108
+const V_JIT_CODE_PTR    = 0x0110
+const V_JIT_RAM_PTR     = 0x0118
+const V_EXIT_CODE       = 0x0120
+const V_ARG_CNT         = 0x0128
+const V_PE_TEXT_RVA     = 0x0130
+const V_PE_IDATA_RVA    = 0x0138
+const V_PE_BSS_RVA      = 0x0140
+const V_PE_TEXT_FSIZE   = 0x0148
+const V_PE_TEXT_VSIZE   = 0x0150
+const V_PE_IAT_RVA      = 0x0158
+const V_PE_IDATA_RAW    = 0x0160
+const V_LINE_LEN        = 0x0168
+const V_TEMP0           = 0x0170
+const V_TEMP1           = 0x0178
+const V_TEMP2           = 0x0180
+const V_TEMP3           = 0x0188
+const V_ATOM_IS_NEG     = 0x0190
+const V_EXPR_ERR        = 0x0198
+const V_MEM_SCALE       = 0x01A0
+const V_SUBSYSTEM       = 0x01A8
+
+// --- CLI & Scratch Buffers (0x001000 .. 0x007FFF) ---
+const ARG0              = 0x001000
+const ARG1              = 0x001200
+const ARG2              = 0x001400
+const ARG3              = 0x001600
+const LINE_BUF          = 0x001800
+const MN_BUF            = 0x001C00
+const TMP_NAME          = 0x001C80
+const TMP_NAME2         = 0x001D00
+const DIR_NAME          = 0x002800
+const TMP_STR           = 0x003000
+
+// --- Major Compiler Arenas (fit inside first 4 MiB; user RAM extends to 16 MiB) ---
+const SRC_BUF           = 0x020000
+const SRC_MAX           = 0x07FFF0
+const LABEL_TBL         = 0x0A0000   // 512 KiB = 8192-slot open-addressing hash table
+const CONST_TBL         = 0x120000   // 512 KiB = 8192-slot open-addressing hash table
+const DATA_BLOB         = 0x1A0000   // 256 KiB static data staging
+const CODE_BUF          = 0x1E0000   // 1 MiB emitted machine code
+const PE_BUF            = 0x2E0000   // 1 MiB PE64 output image (ends 0x3E0000 < 0x3FFFF0)
+
+const HASH_SLOTS        = 8192
+const HASH_MASK         = 8191
+const DEFAULT_ORG       = 0x8000
+const STONE_RAM_TOTAL   = 0x1000000  // 16 MiB virtual RAM (0 bytes on disk in .bss!)
+
+// --- Win32 KERNEL32.dll IAT Slots (for `sys <slot>`) ---
+const SYS_EXIT          = 0
+const SYS_GET_STD       = 1
+const SYS_WRITE_FILE    = 2
+const SYS_READ_FILE     = 3
+const SYS_CREATE_FILE   = 4
+const SYS_CLOSE_HANDLE  = 5
+const SYS_GET_CMD_LINE  = 6
+const SYS_VIRTUAL_ALLOC = 7
+const SYS_VIRTUAL_FREE  = 8
+const SYS_LOAD_LIB      = 9
+const SYS_GET_PROC      = 10
+const SYS_QPC           = 11
+const SYS_QPF           = 12
+
+// --- Packed 64-bit Little-Endian Mnemonic Keys (O(1) single-cmp dispatch!) ---
+const K_CONST    = 0x74736E6F63
+const K_ORG      = 0x67726F
+const K_DATA     = 0x61746164
+const K_BYTES    = 0x7365747962
+const K_SET      = 0x746573
+const K_CALL     = 0x6C6C6163
+const K_CMP      = 0x706D63
+const K_MOV      = 0x766F6D
+const K_LOAD     = 0x64616F6C
+const K_POP      = 0x706F70
+const K_PUSH     = 0x68737570
+const K_JE       = 0x656A
+const K_JMP      = 0x706D6A
+const K_RET      = 0x746572
+const K_STORE    = 0x65726F7473
+const K_ADD      = 0x646461
+const K_INC      = 0x636E69
+const K_JNE      = 0x656E6A
+const K_LOADB    = 0x6264616F6C
+const K_STOREB   = 0x6265726F7473
+const K_DEC      = 0x636564
+const K_SUB      = 0x627573
+const K_AND      = 0x646E61
+const K_OR       = 0x726F
+const K_XOR      = 0x726F78
+const K_SHL      = 0x6C6873
+const K_SHR      = 0x726873
+const K_MUL      = 0x6C756D
+const K_LOADD    = 0x6464616F6C
+const K_STORED   = 0x6465726F7473
+const K_STOREW   = 0x7765726F7473
+const K_JLE      = 0x656C6A
+const K_JL       = 0x6C6A
+const K_JGE      = 0x65676A
+const K_JG       = 0x676A
+const K_PTR      = 0x727470
+const K_PEEKB    = 0x626B656570
+const K_POKEB    = 0x62656B6F70
+const K_PEEKD    = 0x646B656570
+const K_POKED    = 0x64656B6F70
+const K_PEEKQ    = 0x716B656570
+const K_POKEQ    = 0x71656B6F70
+const K_FILLB    = 0x626C6C6966
+const K_FILLD    = 0x646C6C6966
+const K_FILLQ    = 0x716C6C6966
+const K_BLIT     = 0x74696C62
+const K_CMOVE    = 0x65766F6D63
+const K_CMOVNE   = 0x656E766F6D63
+const K_CMOVL    = 0x6C766F6D63
+const K_CMOVG    = 0x67766F6D63
+const K_RDTSC    = 0x6373746472
+const K_FNPTR    = 0x7274706E66
+const K_CALLWIN  = 0x6E69776C6C6163
+const K_DIV      = 0x766964
+const K_MOD      = 0x646F6D
+const K_NOT      = 0x746F6E
+const K_NEG      = 0x67656E
+const K_SAR      = 0x726173
+const K_SWAP     = 0x70617773
+const K_JZ       = 0x7A6A
+const K_JNZ      = 0x7A6E6A
+const K_PRINT    = 0x746E697270
+const K_PRINTN   = 0x6E746E697270
+const K_PRINTX   = 0x78746E697270
+const K_PRINTB   = 0x62746E697270
+const K_PUTC     = 0x63747570
+const K_PRINTS   = 0x73746E697270
+const K_SYS      = 0x737973
+const K_JITCALL  = 0x6C6C616374696A
+const K_HALT     = 0x746C6168
+const K_NOP      = 0x706F6E
+const K_RAW      = 0x776172
+const K_BIN      = 0x6E6962
+const K_SUBSYSTEM = 0x6574737973627573
+const K_CALLWINX = 0x786E69776C6C6163
+const K_CBWRAP   = 0x706172776263
+const K_VLOAD    = 0x64616F6C76
+const K_VSTORE   = 0x65726F747376
+const K_VMOVD    = 0x64766F6D76
+const K_VSPLATD  = 0x6474616C707376
+const K_VMOV     = 0x766F6D76
+const K_VPADDUSB = 0x6273756464617076
+const K_VPSUBUSB = 0x6273756275737076
+const K_VPAVGB   = 0x626776617076
+const K_VPAND    = 0x646E617076
+const K_VPOR     = 0x726F7076
+const K_VPXOR    = 0x726F787076
+const K_VFILL4   = 0x346C6C696676
+const K_VCOPY4   = 0x3479706F6376
+const K_LOADW    = 0x7764616F6C
+const K_PEEKW    = 0x776B656570
+const K_POKEW    = 0x77656B6F70
+const K_UDIV     = 0x76696475
+const K_UMOD     = 0x646F6D75
+const K_JB       = 0x626A
+const K_JBE      = 0x65626A
+const K_JA       = 0x616A
+const K_JAE      = 0x65616A
+
+// --- Static Strings & Native x86-64 Runtime Templates (placed at 0x8000) ---
+org 0x8000
+
+data STR_HELP = "STONE v1.0 - Direct Binary Machine-Code Programming Language\n\nUsage:\n  stone run <file.stone>               Compile to binary in RAM and run\n  stone build <file.stone> <out.exe>   Compile to standalone Windows .exe\n  stone bin <file.stone> <out.bin>     Emit raw x86-64 machine-code binary\n  stone inspect <file.stone>           Show 1-to-1 hex & binary translation\n  stone <file.stone>                   Shortcut for `stone run <file.stone>`\n"
+
+data CMD_RUN      = "run"
+data CMD_BUILD    = "build"
+data CMD_BIN      = "bin"
+data CMD_INSPECT  = "inspect"
+data CMD_HELP     = "help"
+data CMD_H        = "-h"
+data CMD_HELP2    = "--help"
+
+data STR_ERR_PRE  = "Stone error (line "
+data STR_ERR_MID  = "): "
+data STR_ERR_OPEN = "Could not open input file: "
+data STR_ERR_WRIT = "Could not create output file: "
+data STR_ERR_INST = "Unknown instruction: "
+data STR_ERR_LBL  = "Undefined label: "
+data STR_ERR_REG  = "Expected register (r0..r7)"
+data STR_ERR_MEM  = "Invalid memory operand"
+data STR_ERR_NUM  = "Invalid number or undefined constant: "
+data STR_ERR_SYN  = "Syntax error"
+data STR_ERR_BIN  = "Invalid binary bits in `bin` instruction"
+data STR_ERR_ALLOC = "VirtualAlloc failed"
+data STR_ERR_LONG     = "Line too long (max 1023 bytes)"
+data STR_ERR_IDENT    = "Identifier too long (max 55 chars)"
+data STR_ERR_BIGSRC   = "Input file too large (max 512 KB)"
+data STR_ERR_LBLFULL  = "Too many labels (max 4096)"
+data STR_ERR_CNSTFULL = "Too many constants (max 4096)"
+data STR_ERR_DATAFULL = "Static data too large (max 256 KB)"
+data STR_ERR_CODEFULL = "Compiled machine code too large (max 1 MB)"
+data STR_ERR_PEFULL   = "PE executable too large (max 1 MB)"
+data STR_ERR_VREG     = "Expected SSE2 vector register (v0..v7)"
+data STR_ERR_INC      = "Include nesting too deep (max 4)"
+
+data STR_BUILT    = "Compiled "
+data STR_ARROW    = " -> "
+data STR_OPEN_PAR = " ("
+data STR_BYTES_CL = " bytes)\n"
+
+data STR_INSP_TOP = "=== STONE DIRECT BINARY TRANSLATION ===\nFile: "
+data STR_INSP_SEP = "\n------------------------------------------------------------------------\n"
+data STR_INSP_HEX = "   HEX : "
+data STR_INSP_BIN = "   BIN : "
+data STR_INSP_SUM1 = "Instructions : "
+data STR_INSP_SUM2 = "User binary  : "
+data STR_INSP_BITS = " bits)\n"
+data STR_INSP_BYTES_P = " bytes ("
+data STR_INSP_SUM3 = "Total binary : "
+data STR_INSP_LBL  = "  <label> "
+data STR_AT_HEX    = " @ "
+
+// Built-in runtime label names
+data LBL_EPILOGUE   = "__epilogue"
+data LBL_RT_WRITE   = "__rt_write"
+data LBL_RT_PUTC    = "__rt_putc"
+data LBL_RT_PRINTS  = "__rt_prints"
+data LBL_RT_PRINTI  = "__rt_print_int"
+data LBL_RT_PRINTX  = "__rt_print_hex"
+data LBL_RT_PRINTB  = "__rt_print_bin"
+data LBL_RT_SYS     = "__rt_sys"
+data LBL_RT_CALLWIN = "__rt_callwin"
+data LBL_RT_CALLWINX = "__rt_callwinx"
+data LBL_RT_CBWRAP  = "__rt_cbwrap"
+data LBL_RT_JITCALL = "__rt_jitcall"
+
+// PE64 section & KERNEL32 import names (13 imports fit in a single 512B .idata sector!)
+data PE_SEC_TEXT  = ".text"
+data PE_SEC_IDATA = ".idata"
+data PE_SEC_BSS   = ".bss"
+data PE_DLL_NAME  = "KERNEL32.dll"
+data PE_FN0       = "ExitProcess"
+data PE_FN1       = "GetStdHandle"
+data PE_FN2       = "WriteFile"
+data PE_FN3       = "ReadFile"
+data PE_FN4       = "CreateFileA"
+data PE_FN5       = "CloseHandle"
+data PE_FN6       = "GetCommandLineA"
+data PE_FN7       = "VirtualAlloc"
+data PE_FN8       = "VirtualFree"
+data PE_FN9       = "LoadLibraryA"
+data PE_FN10      = "GetProcAddress"
+data PE_FN11      = "QueryPerformanceCounter"
+data PE_FN12      = "QueryPerformanceFrequency"
+
+// --- Native x86-64 Machine-Code Templates for __stone_main & Runtime ---
+bytes RT_PROLOG_A = 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x49, 0x89, 0xCF, 0x49, 0x89, 0xD6, 0x49, 0x89, 0xA7, 0xF8, 0xFF, 0x3F, 0x00, 0x48, 0x8D, 0x35
+
+bytes RT_PROLOG_B = 0x8B, 0x06, 0x8B, 0x4E, 0x04, 0x85, 0xC9, 0x74, 0x0C, 0x48, 0x83, 0xC6, 0x08, 0x49, 0x8D, 0x3C, 0x07, 0xF3, 0xA4, 0xEB, 0xEB, 0x31, 0xDB, 0x31, 0xF6, 0x31, 0xFF, 0x31, 0xED, 0x45, 0x31, 0xE4, 0x45, 0x31, 0xED, 0x45, 0x31, 0xD2, 0x45, 0x31, 0xDB
+
+bytes RT_EPILOG = 0x49, 0x8B, 0xA7, 0xF8, 0xFF, 0x3F, 0x00, 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3
+
+// __rt_write: caches stdout HANDLE in [r15 + 0x3FFFF0] so GetStdHandle runs ONCE per program!
+bytes RT_WRITE_1 = 0x41, 0x52, 0x41, 0x53, 0x48, 0x89, 0xE0, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x89, 0x54, 0x24, 0x38, 0x4C, 0x89, 0x44, 0x24, 0x40, 0x49, 0x8B, 0x87, 0xF0, 0xFF, 0x3F, 0x00, 0x48, 0x85, 0xC0, 0x75, 0x12, 0x48, 0xC7, 0xC1, 0xF5, 0xFF, 0xFF, 0xFF, 0x41, 0xFF, 0x56, 0x08, 0x49, 0x89, 0x87, 0xF0, 0xFF, 0x3F, 0x00
+bytes RT_WRITE_2 = 0x48, 0x89, 0xC1, 0x48, 0x8B, 0x54, 0x24, 0x38, 0x4C, 0x8B, 0x44, 0x24, 0x40, 0x4C, 0x8D, 0x4C, 0x24, 0x28, 0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00, 0x41, 0xFF, 0x56, 0x10, 0x48, 0x8B, 0x64, 0x24, 0x30, 0x41, 0x5B, 0x41, 0x5A, 0xC3
+
+bytes RT_PUTC_A   = 0x48, 0x83, 0xEC, 0x10, 0x88, 0x0C, 0x24, 0x48, 0x89, 0xE2, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00
+bytes RT_PUTC_B   = 0x48, 0x83, 0xC4, 0x10, 0xC3
+
+bytes RT_PRINTS_A = 0x49, 0x8D, 0x14, 0x0F, 0x45, 0x31, 0xC0, 0x42, 0x80, 0x3C, 0x02, 0x00, 0x74, 0x05, 0x49, 0xFF, 0xC0, 0xEB, 0xF4
+
+bytes RT_PRINTI_1 = 0x48, 0x83, 0xEC, 0x40, 0x49, 0x89, 0xD1, 0x4C, 0x8D, 0x44, 0x24, 0x3F, 0x48, 0x85, 0xC9, 0x79, 0x07, 0x48, 0xF7, 0xD9, 0x49, 0x83, 0xC9, 0x02, 0x41, 0xF6, 0xC1, 0x01, 0x74, 0x07, 0x41, 0xC6, 0x00, 0x0A, 0x49, 0xFF, 0xC8
+bytes RT_PRINTI_2 = 0x48, 0x89, 0xC8, 0x48, 0xC7, 0xC1, 0x0A, 0x00, 0x00, 0x00, 0x31, 0xD2, 0x48, 0xF7, 0xF1, 0x80, 0xC2, 0x30, 0x41, 0x88, 0x10, 0x49, 0xFF, 0xC8, 0x48, 0x85, 0xC0, 0x75, 0xED
+bytes RT_PRINTI_3 = 0x41, 0xF6, 0xC1, 0x02, 0x74, 0x07, 0x41, 0xC6, 0x00, 0x2D, 0x49, 0xFF, 0xC8, 0x49, 0x8D, 0x50, 0x01, 0x4C, 0x8D, 0x44, 0x24, 0x40, 0x49, 0x29, 0xD0
+bytes RT_PRINTI_B = 0x48, 0x83, 0xC4, 0x40, 0xC3
+
+bytes RT_PRINTX_1 = 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8D, 0x44, 0x24, 0x1F, 0x41, 0xC6, 0x00, 0x0A, 0x49, 0xFF, 0xC8, 0x48, 0x89, 0xC8, 0x83, 0xE0, 0x0F, 0x3C, 0x0A, 0x72, 0x02, 0x04, 0x07, 0x04, 0x30, 0x41, 0x88, 0x00
+bytes RT_PRINTX_2 = 0x49, 0xFF, 0xC8, 0x48, 0xC1, 0xE9, 0x04, 0x48, 0x85, 0xC9, 0x75, 0xE3, 0x41, 0xC6, 0x00, 0x78, 0x49, 0xFF, 0xC8, 0x41, 0xC6, 0x00, 0x30, 0x4C, 0x89, 0xC2, 0x4C, 0x8D, 0x44, 0x24, 0x20, 0x49, 0x29, 0xD0
+bytes RT_PRINTX_B = 0x48, 0x83, 0xC4, 0x20, 0xC3
+
+bytes RT_PRINTB_1 = 0x48, 0x83, 0xEC, 0x50, 0x4C, 0x8D, 0x44, 0x24, 0x4F, 0x41, 0xC6, 0x00, 0x0A, 0x49, 0xFF, 0xC8, 0x48, 0x89, 0xC8, 0x83, 0xE0, 0x01, 0x04, 0x30, 0x41, 0x88, 0x00, 0x49, 0xFF, 0xC8, 0x48, 0xD1, 0xE9
+bytes RT_PRINTB_2 = 0x48, 0x85, 0xC9, 0x75, 0xEA, 0x41, 0xC6, 0x00, 0x62, 0x49, 0xFF, 0xC8, 0x41, 0xC6, 0x00, 0x30, 0x4C, 0x89, 0xC2, 0x4C, 0x8D, 0x44, 0x24, 0x50, 0x49, 0x29, 0xD0
+bytes RT_PRINTB_B = 0x48, 0x83, 0xC4, 0x50, 0xC3
+
+bytes RT_SYS_1    = 0x41, 0x52, 0x41, 0x53, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x89, 0x54, 0x24, 0x40, 0x4C, 0x89, 0x64, 0x24, 0x20, 0x4C, 0x89, 0x6C, 0x24, 0x28, 0x4C, 0x89, 0x54, 0x24, 0x30
+bytes RT_SYS_2    = 0x48, 0x89, 0xD9, 0x48, 0x89, 0xF2, 0x49, 0x89, 0xF8, 0x49, 0x89, 0xE9, 0x41, 0xFF, 0x14, 0x06, 0x48, 0x89, 0xC3, 0x48, 0x8B, 0x64, 0x24, 0x40, 0x41, 0x5B, 0x41, 0x5A, 0xC3
+
+// __rt_callwin(rax = fn_ptr): calls ANY Win64 DLL function pointer with r0..r6 -> r0!
+bytes RT_CALLWIN_2 = 0x48, 0x89, 0xD9, 0x48, 0x89, 0xF2, 0x49, 0x89, 0xF8, 0x49, 0x89, 0xE9, 0xFF, 0xD0, 0x48, 0x89, 0xC3, 0x48, 0x8B, 0x64, 0x24, 0x40, 0x41, 0x5B, 0x41, 0x5A, 0xC3
+
+// __rt_callwinx(rax = fn_ptr, rcx = arg_buf_ram_offset): up to 14 Win64 args (0..13) -> r0!
+bytes RT_CALLWINX_1 = 0x41, 0x52, 0x41, 0x53, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0x54, 0x24, 0x70, 0x4D, 0x8D, 0x04, 0x0F, 0x41, 0xB9, 0x20, 0x00, 0x00, 0x00, 0x4B, 0x8B, 0x14, 0x08, 0x4A, 0x89, 0x14, 0x0C, 0x49, 0x83, 0xC1, 0x08, 0x49, 0x83, 0xF9, 0x70, 0x7C, 0xEE
+bytes RT_CALLWINX_2 = 0x49, 0x8B, 0x08, 0x49, 0x8B, 0x50, 0x08, 0x4D, 0x8B, 0x48, 0x18, 0x4D, 0x8B, 0x40, 0x10, 0xFF, 0xD0, 0x48, 0x89, 0xC3, 0x48, 0x8B, 0x64, 0x24, 0x70, 0x41, 0x5B, 0x41, 0x5A, 0xC3
+
+// __rt_cbwrap(rcx = handler_abs_ptr) -> rax = Win64 RWX callback trampoline!
+bytes RT_CBWRAP_1 = 0x56, 0x57, 0x41, 0x52, 0x41, 0x53, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x89, 0x54, 0x24, 0x20, 0x48, 0x89, 0x4C, 0x24, 0x28, 0x31, 0xC9, 0xBA, 0x00, 0x10, 0x00, 0x00, 0x41, 0xB8, 0x00, 0x30, 0x00, 0x00, 0x41, 0xB9, 0x40, 0x00, 0x00, 0x00, 0x41, 0xFF, 0x56, 0x38, 0x48, 0x89, 0xC7, 0x48, 0x8D, 0x35, 0x40, 0x00, 0x00, 0x00
+bytes RT_CBWRAP_2 = 0xB9, 0x1C, 0x00, 0x00, 0x00, 0xF3, 0xA4, 0x66, 0xC7, 0x07, 0x49, 0xBF, 0x4C, 0x89, 0x7F, 0x02, 0x66, 0xC7, 0x47, 0x0A, 0x49, 0xBE, 0x4C, 0x89, 0x77, 0x0C, 0x66, 0xC7, 0x47, 0x14, 0x48, 0xB8, 0x48, 0x8B, 0x4C, 0x24, 0x28, 0x48, 0x89, 0x4F, 0x16, 0x48, 0x83, 0xC7, 0x1E, 0xB9, 0x16, 0x00, 0x00, 0x00, 0xF3, 0xA4, 0x48, 0x8B, 0x64, 0x24, 0x20, 0x41, 0x5B, 0x41, 0x5A, 0x5F, 0x5E, 0xC3
+bytes RT_CBWRAP_3 = 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCB, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC7, 0x4C, 0x89, 0xCD, 0xFF, 0xD0, 0x48, 0x89, 0xD8, 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3
+
+bytes RT_JITCALL  = 0x41, 0x52, 0x41, 0x53, 0x48, 0x89, 0xE2, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0x54, 0x24, 0x20, 0x4C, 0x89, 0xF2, 0xFF, 0xD0, 0x48, 0x89, 0xC3, 0x48, 0x8B, 0x64, 0x24, 0x20, 0x41, 0x5B, 0x41, 0x5A, 0xC3
+
+// Register hw code lookup table for r0..r7
+bytes REG_HW_TBL = 3, 6, 7, 5, 12, 13, 10, 11
+
+// ============================================================================
+// ENTRY POINT
+// ============================================================================
+_main:
+    call parse_cli_args
+    load r0, [V_ARG_CNT]
+    cmp r0, 2
+    jl show_help
+
+    // Check help flags
+    set r0, ARG1
+    set r1, CMD_HELP
+    call str_eq
+    cmp r0, 1
+    je show_help
+
+    set r0, ARG1
+    set r1, CMD_H
+    call str_eq
+    cmp r0, 1
+    je show_help
+
+    set r0, ARG1
+    set r1, CMD_HELP2
+    call str_eq
+    cmp r0, 1
+    je show_help
+
+    // Check `run`
+    set r0, ARG1
+    set r1, CMD_RUN
+    call str_eq
+    cmp r0, 1
+    je mode_run
+
+    // Check `build`
+    set r0, ARG1
+    set r1, CMD_BUILD
+    call str_eq
+    cmp r0, 1
+    je mode_build
+
+    // Check `bin`
+    set r0, ARG1
+    set r1, CMD_BIN
+    call str_eq
+    cmp r0, 1
+    je mode_bin
+
+    // Check `inspect`
+    set r0, ARG1
+    set r1, CMD_INSPECT
+    call str_eq
+    cmp r0, 1
+    je mode_inspect
+
+    // Shortcut: `stone <file.stone>` runs directly when 2 args
+    load r0, [V_ARG_CNT]
+    cmp r0, 2
+    jne show_help
+    set r0, ARG1
+    set r1, ARG2
+    call copy_zstr
+    store [V_MODE], 0
+    jmp do_compile
+
+mode_run:
+    load r0, [V_ARG_CNT]
+    cmp r0, 3
+    jl show_help
+    store [V_MODE], 0
+    jmp do_compile
+
+mode_build:
+    load r0, [V_ARG_CNT]
+    cmp r0, 4
+    jl show_help
+    store [V_MODE], 1
+    jmp do_compile
+
+mode_bin:
+    load r0, [V_ARG_CNT]
+    cmp r0, 4
+    jl show_help
+    store [V_MODE], 2
+    jmp do_compile
+
+mode_inspect:
+    load r0, [V_ARG_CNT]
+    cmp r0, 3
+    jl show_help
+    store [V_MODE], 3
+    jmp do_compile
+
+show_help:
+    prints STR_HELP
+    halt 0
+
+do_compile:
+    call read_input_file
+
+    load r0, [V_MODE]
+    cmp r0, 3
+    jne skip_insp_hdr
+    prints STR_INSP_TOP
+    prints ARG2
+    prints STR_INSP_SEP
+skip_insp_hdr:
+
+    call compile_program
+
+    load r0, [V_MODE]
+    cmp r0, 0
+    je finish_run
+    cmp r0, 1
+    je finish_build
+    cmp r0, 2
+    je finish_bin
+    jmp finish_inspect
+
+finish_run:
+    call run_jit
+    load r0, [V_EXIT_CODE]
+    halt r0
+
+finish_build:
+    call build_pe64
+    set r0, ARG3
+    set r1, PE_BUF
+    load r2, [V_PE_LEN]
+    call write_output_file
+    prints STR_BUILT
+    prints ARG2
+    prints STR_ARROW
+    prints ARG3
+    prints STR_OPEN_PAR
+    load r0, [V_PE_LEN]
+    printn r0
+    prints STR_BYTES_CL
+    halt 0
+
+finish_bin:
+    set r0, ARG3
+    set r1, CODE_BUF
+    load r2, [V_CODE_LEN]
+    call write_output_file
+    prints STR_BUILT
+    prints ARG2
+    prints STR_ARROW
+    prints ARG3
+    prints STR_OPEN_PAR
+    load r0, [V_CODE_LEN]
+    printn r0
+    prints STR_BYTES_CL
+    halt 0
+
+finish_inspect:
+    prints STR_INSP_SEP
+    prints STR_INSP_SUM1
+    load r0, [V_INSTR_CNT]
+    print r0
+
+    prints STR_INSP_SUM2
+    load r0, [V_USER_CODE_END]
+    load r1, [V_USER_CODE_START]
+    sub r0, r1
+    printn r0
+    prints STR_INSP_BYTES_P
+    mul r0, 8
+    printn r0
+    prints STR_INSP_BITS
+
+    prints STR_INSP_SUM3
+    load r0, [V_CODE_LEN]
+    printn r0
+    prints STR_INSP_BYTES_P
+    mul r0, 8
+    printn r0
+    prints STR_INSP_BITS
+    halt 0
+
+// ============================================================================
+// CLI ARGUMENT PARSER (via Win32 GetCommandLineA)
+// ============================================================================
+parse_cli_args:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    sys SYS_GET_CMD_LINE
+    // r0 = raw hardware pointer to command line string
+    mov r1, r0
+    set r2, 0              // arg count
+    set r3, ARG0           // current arg dest in Stone RAM
+
+cli_next_arg:
+    // Skip spaces and tabs
+    peekb r4, r1
+    cmp r4, 0
+    je cli_done
+    cmp r4, ' '
+    je cli_skip_ws
+    cmp r4, '\t'
+    je cli_skip_ws
+    jmp cli_start_tok
+cli_skip_ws:
+    inc r1
+    jmp cli_next_arg
+
+cli_start_tok:
+    cmp r2, 4
+    jge cli_done
+    mov r5, r3             // write cursor
+    cmp r4, '"'
+    je cli_quoted
+
+cli_unquoted:
+    peekb r4, r1
+    cmp r4, 0
+    je cli_end_tok
+    cmp r4, ' '
+    je cli_end_tok
+    cmp r4, '\t'
+    je cli_end_tok
+    storeb [r5], r4
+    inc r5
+    inc r1
+    jmp cli_unquoted
+
+cli_quoted:
+    inc r1                 // skip opening quote
+cli_quoted_loop:
+    peekb r4, r1
+    cmp r4, 0
+    je cli_end_tok
+    cmp r4, '"'
+    je cli_quoted_end
+    storeb [r5], r4
+    inc r5
+    inc r1
+    jmp cli_quoted_loop
+cli_quoted_end:
+    inc r1                 // skip closing quote
+
+cli_end_tok:
+    storeb [r5], 0
+    inc r2
+    add r3, 0x200
+    jmp cli_next_arg
+
+cli_done:
+    store [V_ARG_CNT], r2
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// FILE I/O (via Win32 CreateFileA / ReadFile / WriteFile / CloseHandle)
+// ============================================================================
+read_input_file:
+    store [V_SRC_LEN], 0
+    set r0, ARG2
+    set r1, 0
+    call load_file_recursive
+    load r1, [V_SRC_LEN]
+    set r2, SRC_BUF
+    add r2, r1
+    storeb [r2], 0
+    ret
+
+// load_file_recursive(r0 = path_ram, r1 = depth)
+// Expands `include "rel.stone"` recursively into SRC_BUF using PE_BUF as staging!
+load_file_recursive:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+
+    cmp r1, 4
+    jle lfr_depth_ok
+    prints STR_ERR_INC
+    putc '\n'
+    halt 1
+lfr_depth_ok:
+    // Save path_ram and depth on stack
+    push r0                // [sp+8] = path_ram
+    push r1                // [sp+0] = depth
+
+    // Compute staging buffer & max read size for this depth:
+    //   depth 0 -> PE_BUF + 0x00000 (max SRC_MAX = 512KB)
+    //   depth d -> PE_BUF + 0x80000 + (d-1)*0x20000 (max 128KB)
+    cmp r1, 0
+    jne lfr_sub_buf
+    set r7, PE_BUF
+    set r6, SRC_MAX
+    jmp lfr_open
+lfr_sub_buf:
+    mov r7, r1
+    dec r7
+    shl r7, 17             // * 0x20000
+    add r7, PE_BUF
+    add r7, 0x80000
+    set r6, 0x1FFF0
+
+lfr_open:
+    // Open file at path_ram (in r0)
+    push r6
+    push r7
+    mov r7, r0             // path_ram
+    ptr r0, [r7]
+    set r1, 0x80000000
+    set r2, 1
+    set r3, 0
+    set r4, 3
+    set r5, 0x80
+    set r6, 0
+    sys SYS_CREATE_FILE
+    cmp r0, -1
+    jne lfr_open_ok
+    prints STR_ERR_OPEN
+    prints r7
+    putc '\n'
+    halt 1
+lfr_open_ok:
+    pop r7                 // stage_buf
+    pop r6                 // max_read
+    store [V_FILE_HANDLE], r0
+    ptr r1, [r7]
+    mov r2, r6
+    ptr r3, [V_IO_TEMP]
+    set r4, 0
+    sys SYS_READ_FILE
+    loadd r5, [V_IO_TEMP]  // bytes_read
+    load r0, [V_FILE_HANDLE]
+    sys SYS_CLOSE_HANDLE
+    cmp r5, r6
+    jl lfr_read_ok
+    prints STR_ERR_BIGSRC
+    putc '\n'
+    halt 1
+
+lfr_read_ok:
+    // Now scan stage_buf[0..r5) line-by-line!
+    // r7 = stage_buf, r5 = end_ptr (stage_buf + bytes_read), r4 = cur_ptr
+    mov r4, r7
+    add r5, r7
+
+lfr_line_lp:
+    cmp r4, r5
+    jge lfr_done
+    mov r2, r4             // line_start
+lfr_find_nl:
+    cmp r4, r5
+    jge lfr_got_line
+    loadb r0, [r4]
+    cmp r0, 10
+    je lfr_got_nl
+    inc r4
+    jmp lfr_find_nl
+lfr_got_nl:
+    mov r3, r4             // line_end (before '\n')
+    inc r4                 // advance past '\n'
+    jmp lfr_chk_inc
+lfr_got_line:
+    mov r3, r4
+
+lfr_chk_inc:
+    // Skip leading spaces/tabs on line [r2..r3)
+    mov r0, r2
+lfr_skip_ws:
+    cmp r0, r3
+    jge lfr_emit_line
+    loadb r1, [r0]
+    cmp r1, ' '
+    je lfr_ws_inc
+    cmp r1, '\t'
+    je lfr_ws_inc
+    jmp lfr_chk_kw
+lfr_ws_inc:
+    inc r0
+    jmp lfr_skip_ws
+
+lfr_chk_kw:
+    // Need at least 10 chars: `include "x"`
+    mov r1, r3
+    sub r1, r0
+    cmp r1, 10
+    jl lfr_emit_line
+    // Check `include` + space/tab
+    loadb r1, [r0 + 0]
+    cmp r1, 'i'
+    jne lfr_emit_line
+    loadb r1, [r0 + 1]
+    cmp r1, 'n'
+    jne lfr_emit_line
+    loadb r1, [r0 + 2]
+    cmp r1, 'c'
+    jne lfr_emit_line
+    loadb r1, [r0 + 3]
+    cmp r1, 'l'
+    jne lfr_emit_line
+    loadb r1, [r0 + 4]
+    cmp r1, 'u'
+    jne lfr_emit_line
+    loadb r1, [r0 + 5]
+    cmp r1, 'd'
+    jne lfr_emit_line
+    loadb r1, [r0 + 6]
+    cmp r1, 'e'
+    jne lfr_emit_line
+    loadb r1, [r0 + 7]
+    cmp r1, ' '
+    je lfr_find_q1
+    cmp r1, '\t'
+    jne lfr_emit_line
+
+lfr_find_q1:
+    add r0, 8
+lfr_q1_lp:
+    cmp r0, r3
+    jge lfr_emit_line
+    loadb r1, [r0]
+    cmp r1, ' '
+    je lfr_q1_next
+    cmp r1, '\t'
+    je lfr_q1_next
+    cmp r1, '"'
+    jne lfr_emit_line
+    inc r0                 // r0 = start of include filename
+    jmp lfr_find_q2
+lfr_q1_next:
+    inc r0
+    jmp lfr_q1_lp
+
+lfr_find_q2:
+    mov r1, r0
+lfr_q2_lp:
+    cmp r1, r3
+    jge lfr_emit_line
+    loadb r6, [r1]
+    cmp r6, '"'
+    je lfr_do_inc
+    inc r1
+    jmp lfr_q2_lp
+
+lfr_do_inc:
+    // Quoted include path is [r0..r1)!
+    // Build child_path in TMP_STR + (depth+1)*0x200
+    // Stack top: [sp+0]=depth, [sp+8]=path_ram
+    pop r6                 // depth
+    pop r7                 // parent path_ram
+    push r7
+    push r6
+
+    push r4
+    push r5
+    // dest_path = TMP_STR + (depth + 1) * 0x200
+    mov r2, r6
+    inc r2
+    shl r2, 9              // * 512
+    add r2, TMP_STR
+    mov r4, r2             // save dest_path start
+
+    // Find last '\\' or '/' in parent path_ram (r7)
+    mov r3, r7
+    set r5, 0              // last_sep_end (0 if none)
+lfr_dir_scan:
+    loadb r6, [r3]
+    cmp r6, 0
+    je lfr_dir_copy
+    inc r3
+    cmp r6, '\\'
+    je lfr_mark_sep
+    cmp r6, '/'
+    je lfr_mark_sep
+    jmp lfr_dir_scan
+lfr_mark_sep:
+    mov r5, r3
+    jmp lfr_dir_scan
+
+lfr_dir_copy:
+    // If child starts with drive letter (X:) or slash, skip parent dir prefix
+    loadb r6, [r0]
+    cmp r6, '\\'
+    je lfr_cp_child
+    cmp r6, '/'
+    je lfr_cp_child
+    loadb r6, [r0 + 1]
+    cmp r6, ':'
+    je lfr_cp_child
+    cmp r5, 0
+    je lfr_cp_child
+lfr_dir_lp:
+    cmp r7, r5
+    jge lfr_cp_child
+    loadb r6, [r7]
+    storeb [r2], r6
+    inc r7
+    inc r2
+    jmp lfr_dir_lp
+
+lfr_cp_child:
+    cmp r0, r1
+    jge lfr_child_z
+    loadb r6, [r0]
+    storeb [r2], r6
+    inc r0
+    inc r2
+    jmp lfr_cp_child
+lfr_child_z:
+    storeb [r2], 0
+    mov r0, r4             // child_path (save before restoring r4!)
+    pop r5
+    pop r4
+
+    // Pop depth to compute depth+1, call recursively!
+    pop r1                 // depth
+    push r1
+    inc r1
+    call load_file_recursive
+    jmp lfr_line_lp
+
+lfr_emit_line:
+    // Append raw line [r2..r3) + '\n' into SRC_BUF[V_SRC_LEN..]
+    load r0, [V_SRC_LEN]
+    mov r1, r3
+    sub r1, r2
+    mov r6, r0
+    add r6, r1
+    inc r6
+    cmp r6, SRC_MAX
+    jl lfr_app_ok
+    prints STR_ERR_BIGSRC
+    putc '\n'
+    halt 1
+lfr_app_ok:
+    store [V_SRC_LEN], r6
+    add r0, SRC_BUF
+lfr_app_lp:
+    cmp r2, r3
+    jge lfr_app_nl
+    loadb r6, [r2]
+    storeb [r0], r6
+    inc r2
+    inc r0
+    jmp lfr_app_lp
+lfr_app_nl:
+    storeb [r0], 10
+    jmp lfr_line_lp
+
+lfr_done:
+    pop r1                 // discard depth
+    pop r0                 // discard path_ram
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// write_output_file(r0 = path_ram, r1 = data_ram, r2 = data_len)
+write_output_file:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+
+    mov r7, r0             // save path_ram
+    store [V_TEMP0], r1    // save data_ram
+    store [V_TEMP1], r2    // save data_len
+
+    // CreateFileA(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, NORMAL, 0)
+    ptr r0, [r7]
+    set r1, 0x40000000
+    set r2, 0
+    set r3, 0
+    set r4, 2
+    set r5, 0x80
+    set r6, 0
+    sys SYS_CREATE_FILE
+    cmp r0, -1
+    jne write_open_ok
+    prints STR_ERR_WRIT
+    prints r7
+    putc '\n'
+    halt 1
+
+write_open_ok:
+    store [V_FILE_HANDLE], r0
+    load r7, [V_TEMP0]
+    ptr r1, [r7]
+    load r2, [V_TEMP1]
+    ptr r3, [V_IO_TEMP]
+    set r4, 0
+    sys SYS_WRITE_FILE
+
+    load r0, [V_FILE_HANDLE]
+    sys SYS_CLOSE_HANDLE
+
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// STRING, FORMATTING & ERROR UTILITIES
+// ============================================================================
+
+// fatal(r0 = msg_ram, r1 = detail_zstr_or_0)
+fatal:
+    prints STR_ERR_PRE
+    load r2, [V_LINE_NUM]
+    printn r2
+    prints STR_ERR_MID
+    prints r0
+    cmp r1, 0
+    je fatal_nl
+    prints r1
+fatal_nl:
+    putc '\n'
+    halt 1
+
+// copy_zstr(r0 = src_ram, r1 = dst_ram)
+copy_zstr:
+    push r0
+    push r1
+    push r2
+cz_loop:
+    loadb r2, [r0]
+    storeb [r1], r2
+    cmp r2, 0
+    je cz_done
+    inc r0
+    inc r1
+    jmp cz_loop
+cz_done:
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// copy_slice_z(r0 = src_ram, r1 = len, r2 = dst_ram)
+copy_slice_z:
+    push r0
+    push r1
+    push r2
+    push r3
+csz_loop:
+    cmp r1, 0
+    jle csz_done
+    loadb r3, [r0]
+    storeb [r2], r3
+    inc r0
+    inc r2
+    dec r1
+    jmp csz_loop
+csz_done:
+    storeb [r2], 0
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// copy_lower_z(r0 = src_ram, r1 = len, r2 = dst_ram)
+copy_lower_z:
+    push r0
+    push r1
+    push r2
+    push r3
+clz_loop:
+    cmp r1, 0
+    jle clz_done
+    loadb r3, [r0]
+    cmp r3, 'A'
+    jl clz_store
+    cmp r3, 'Z'
+    jg clz_store
+    add r3, 32
+clz_store:
+    storeb [r2], r3
+    inc r0
+    inc r2
+    dec r1
+    jmp clz_loop
+clz_done:
+    storeb [r2], 0
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// str_eq(r0 = zstr_a, r1 = zstr_b) -> r0 (1 if equal, 0 else)
+str_eq:
+    push r1
+    push r2
+    push r3
+seq_loop:
+    loadb r2, [r0]
+    loadb r3, [r1]
+    cmp r2, r3
+    jne seq_no
+    cmp r2, 0
+    je seq_yes
+    inc r0
+    inc r1
+    jmp seq_loop
+seq_yes:
+    set r0, 1
+    pop r3
+    pop r2
+    pop r1
+    ret
+seq_no:
+    set r0, 0
+    pop r3
+    pop r2
+    pop r1
+    ret
+
+// print_slice(r0 = ptr, r1 = len)
+print_slice:
+    push r0
+    push r1
+    push r2
+psl_loop:
+    cmp r1, 0
+    jle psl_done
+    loadb r2, [r0]
+    putc r2
+    inc r0
+    dec r1
+    jmp psl_loop
+psl_done:
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// print_hex_nibble(r0 = 0..15)
+print_hex_nibble:
+    push r0
+    and r0, 0x0F
+    cmp r0, 10
+    jl phn_dig
+    add r0, 7
+phn_dig:
+    add r0, '0'
+    putc r0
+    pop r0
+    ret
+
+// print_hex_byte(r0 = byte)
+print_hex_byte:
+    push r0
+    push r1
+    mov r1, r0
+    shr r0, 4
+    call print_hex_nibble
+    mov r0, r1
+    call print_hex_nibble
+    pop r1
+    pop r0
+    ret
+
+// print_hex_u16(r0 = val) -> prints "0xXXXX"
+print_hex_u16:
+    push r0
+    push r1
+    mov r1, r0
+    putc '0'
+    putc 'x'
+    mov r0, r1
+    shr r0, 12
+    call print_hex_nibble
+    mov r0, r1
+    shr r0, 8
+    call print_hex_nibble
+    mov r0, r1
+    shr r0, 4
+    call print_hex_nibble
+    mov r0, r1
+    call print_hex_nibble
+    pop r1
+    pop r0
+    ret
+
+// print_bin_byte(r0 = byte) -> prints 8 binary digits
+print_bin_byte:
+    push r0
+    push r1
+    push r2
+    mov r1, r0
+    set r2, 7
+pbb_loop:
+    mov r0, r1
+    shr r0, r2
+    and r0, 1
+    add r0, '0'
+    putc r0
+    dec r2
+    cmp r2, 0
+    jge pbb_loop
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// O(1) FNV-1A HASH SYMBOL TABLES (8192 slots x 64 bytes = 512 KiB each)
+// ============================================================================
+
+// hash_zstr(r0 = zstr) -> r0 = bucket (0..8191)
+hash_zstr:
+    push r1
+    push r2
+    mov r1, r0
+    set r0, 2166136261
+hz_loop:
+    loadb r2, [r1]
+    cmp r2, 0
+    je hz_done
+    xor r0, r2
+    mul r0, 16777619
+    inc r1
+    jmp hz_loop
+hz_done:
+    and r0, HASH_MASK
+    pop r2
+    pop r1
+    ret
+
+// clear_hash_tbl(r0 = tbl_base) -> zeroes first byte of all 8192 slots (O(1) empty mark)
+clear_hash_tbl:
+    push r0
+    push r1
+    set r1, HASH_SLOTS
+cht_lp:
+    storeb [r0], 0
+    add r0, 64
+    dec r1
+    cmp r1, 0
+    jne cht_lp
+    pop r1
+    pop r0
+    ret
+
+// define_label(r0 = name_z, r1 = val) — O(1) open-addressing hash insert/update
+define_label:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    mov r4, r0
+    mov r5, r1
+    call hash_zstr
+    mov r2, r0             // bucket index
+dl_probe:
+    mov r3, r2
+    shl r3, 6              // * 64
+    add r3, LABEL_TBL
+    loadb r0, [r3]
+    cmp r0, 0
+    je dl_add
+    mov r0, r3
+    mov r1, r4
+    call str_eq
+    cmp r0, 1
+    je dl_update
+    inc r2
+    and r2, HASH_MASK
+    jmp dl_probe
+dl_update:
+    store [r3 + 56], r5
+    jmp dl_done
+dl_add:
+    load r2, [V_LABEL_CNT]
+    cmp r2, 4096
+    jl dl_room_ok
+    set r0, STR_ERR_LBLFULL
+    set r1, 0
+    call fatal
+dl_room_ok:
+    mov r0, r4
+    mov r1, r3
+    call copy_zstr
+    store [r3 + 56], r5
+    inc r2
+    store [V_LABEL_CNT], r2
+dl_done:
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// lookup_label(r0 = name_z) -> r0 = val, r1 = 1 if found else 0 (O(1) hash lookup)
+lookup_label:
+    push r2
+    push r3
+    push r4
+    mov r4, r0
+    call hash_zstr
+    mov r2, r0
+ll_probe:
+    mov r3, r2
+    shl r3, 6
+    add r3, LABEL_TBL
+    loadb r0, [r3]
+    cmp r0, 0
+    je ll_miss
+    mov r0, r3
+    mov r1, r4
+    call str_eq
+    cmp r0, 1
+    je ll_hit
+    inc r2
+    and r2, HASH_MASK
+    jmp ll_probe
+ll_hit:
+    load r0, [r3 + 56]
+    set r1, 1
+    pop r4
+    pop r3
+    pop r2
+    ret
+ll_miss:
+    set r0, 0
+    set r1, 0
+    pop r4
+    pop r3
+    pop r2
+    ret
+
+// define_const(r0 = name_z, r1 = val) — O(1) open-addressing hash insert/update
+define_const:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    mov r4, r0
+    mov r5, r1
+    call hash_zstr
+    mov r2, r0
+dc_probe:
+    mov r3, r2
+    shl r3, 6
+    add r3, CONST_TBL
+    loadb r0, [r3]
+    cmp r0, 0
+    je dc_add
+    mov r0, r3
+    mov r1, r4
+    call str_eq
+    cmp r0, 1
+    je dc_update
+    inc r2
+    and r2, HASH_MASK
+    jmp dc_probe
+dc_update:
+    store [r3 + 56], r5
+    jmp dc_done
+dc_add:
+    load r2, [V_CONST_CNT]
+    cmp r2, 4096
+    jl dc_room_ok
+    set r0, STR_ERR_CNSTFULL
+    set r1, 0
+    call fatal
+dc_room_ok:
+    mov r0, r4
+    mov r1, r3
+    call copy_zstr
+    store [r3 + 56], r5
+    inc r2
+    store [V_CONST_CNT], r2
+dc_done:
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// lookup_const(r0 = name_z) -> r0 = val, r1 = 1 if found else 0 (O(1) hash lookup)
+lookup_const:
+    push r2
+    push r3
+    push r4
+    mov r4, r0
+    call hash_zstr
+    mov r2, r0
+lc_probe:
+    mov r3, r2
+    shl r3, 6
+    add r3, CONST_TBL
+    loadb r0, [r3]
+    cmp r0, 0
+    je lc_miss
+    mov r0, r3
+    mov r1, r4
+    call str_eq
+    cmp r0, 1
+    je lc_hit
+    inc r2
+    and r2, HASH_MASK
+    jmp lc_probe
+lc_hit:
+    load r0, [r3 + 56]
+    set r1, 1
+    pop r4
+    pop r3
+    pop r2
+    ret
+lc_miss:
+    set r0, 0
+    set r1, 0
+    pop r4
+    pop r3
+    pop r2
+    ret
+
+// ============================================================================
+// X86-64 DIRECT BINARY MACHINE-CODE EMITTER PRIMITIVES
+// ============================================================================
+
+// emit_u8(r0 = byte)
+emit_u8:
+    push r1
+    push r2
+    load r1, [V_CODE_LEN]
+    cmp r1, 0xFFF00
+    jl eu8_ok
+    set r0, STR_ERR_CODEFULL
+    set r1, 0
+    call fatal
+eu8_ok:
+    mov r2, r1
+    inc r2
+    store [V_CODE_LEN], r2
+    add r1, CODE_BUF
+    storeb [r1], r0
+    pop r2
+    pop r1
+    ret
+
+// emit_i32(r0 = val)
+emit_i32:
+    push r1
+    push r2
+    load r1, [V_CODE_LEN]
+    cmp r1, 0xFFF00
+    jl ei32_ok
+    set r0, STR_ERR_CODEFULL
+    set r1, 0
+    call fatal
+ei32_ok:
+    mov r2, r1
+    add r2, 4
+    store [V_CODE_LEN], r2
+    add r1, CODE_BUF
+    stored [r1], r0
+    pop r2
+    pop r1
+    ret
+
+// emit_i64(r0 = val)
+emit_i64:
+    push r1
+    push r2
+    load r1, [V_CODE_LEN]
+    cmp r1, 0xFFF00
+    jl ei64_ok
+    set r0, STR_ERR_CODEFULL
+    set r1, 0
+    call fatal
+ei64_ok:
+    mov r2, r1
+    add r2, 8
+    store [V_CODE_LEN], r2
+    add r1, CODE_BUF
+    store [r1], r0
+    pop r2
+    pop r1
+    ret
+
+// emit_blob(r0 = ram_src, r1 = len) — fast bulk copy into CODE_BUF
+emit_blob:
+    push r0
+    push r1
+    push r2
+    push r3
+    load r2, [V_CODE_LEN]
+    mov r3, r2
+    add r3, r1
+    cmp r3, 0xFFF00
+    jl eb_ok
+    set r0, STR_ERR_CODEFULL
+    set r1, 0
+    call fatal
+eb_ok:
+    store [V_CODE_LEN], r3
+    add r2, CODE_BUF
+eb_qloop:
+    cmp r1, 8
+    jl eb_bloop
+    load r3, [r0]
+    store [r2], r3
+    add r0, 8
+    add r2, 8
+    sub r1, 8
+    jmp eb_qloop
+eb_bloop:
+    cmp r1, 0
+    jle eb_done
+    loadb r3, [r0]
+    storeb [r2], r3
+    inc r0
+    inc r2
+    dec r1
+    jmp eb_bloop
+eb_done:
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// patch_i32(r0 = code_offset, r1 = val)
+patch_i32:
+    push r0
+    add r0, CODE_BUF
+    stored [r0], r1
+    pop r0
+    ret
+
+// fits_i32(r0 = val) -> r0 (1 if fits signed 32-bit, else 0)
+fits_i32:
+    push r1
+    set r1, -2147483648
+    cmp r0, r1
+    jl fi32_no
+    set r1, 2147483647
+    cmp r0, r1
+    jg fi32_no
+    set r0, 1
+    pop r1
+    ret
+fi32_no:
+    set r0, 0
+    pop r1
+    ret
+
+// emit_rex(r0=w, r1=r, r2=x, r3=b)
+emit_rex:
+    push r0
+    push r1
+    push r2
+    push r3
+    shl r0, 3
+    shl r1, 2
+    shl r2, 1
+    or r0, r1
+    or r0, r2
+    or r0, r3
+    or r0, 0x40
+    call emit_u8
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_modrm(r0=mod, r1=reg, r2=rm)
+emit_modrm:
+    push r0
+    push r1
+    push r2
+    and r0, 3
+    shl r0, 6
+    and r1, 7
+    shl r1, 3
+    and r2, 7
+    or r0, r1
+    or r0, r2
+    call emit_u8
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_sib(r0=scale, r1=idx, r2=base) -> identical bit layout to ModRM!
+emit_sib:
+    jmp emit_modrm
+
+// emit_mem_op(r0=w, r1=op1, r2=op2_or_neg1, r3=reg_field)
+// Reads V_MEM_KIND, V_MEM_BASE, V_MEM_SCALE, V_MEM_VAL
+// Emits compact disp8 (mod=01) whenever -128..127 and supports scaled SIB [rN*2|4|8]!
+emit_mem_op:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+
+    mov r4, r1             // op1
+    mov r5, r2             // op2 or -1
+    mov r6, r3             // reg_field
+
+    // rBit = (reg_field >> 3) & 1
+    mov r1, r6
+    shr r1, 3
+    and r1, 1
+
+    load r2, [V_MEM_KIND]
+    cmp r2, 0
+    jne emo_reg_idx
+
+    // Direct [r15 + addr]: REX(w, rBit, 0, 1)
+    set r2, 0
+    set r3, 1
+    call emit_rex
+    mov r0, r4
+    call emit_u8
+    cmp r5, 0
+    jl emo_d_no_op2
+    mov r0, r5
+    call emit_u8
+emo_d_no_op2:
+    load r3, [V_MEM_VAL]
+    cmp r3, 0
+    jne emo_d_chk8
+    set r0, 0
+    mov r1, r6
+    set r2, 7
+    call emit_modrm
+    jmp emo_done
+emo_d_chk8:
+    cmp r3, -128
+    jl emo_d_disp32
+    cmp r3, 127
+    jg emo_d_disp32
+    set r0, 1
+    mov r1, r6
+    set r2, 7
+    call emit_modrm
+    mov r0, r3
+    and r0, 0xFF
+    call emit_u8
+    jmp emo_done
+emo_d_disp32:
+    set r0, 2
+    mov r1, r6
+    set r2, 7
+    call emit_modrm
+    mov r0, r3
+    call emit_i32
+    jmp emo_done
+
+emo_reg_idx:
+    // Indexed [r15 + base*scale + offset]: REX(w, rBit, base>>3, 1)
+    load r2, [V_MEM_BASE]
+    shr r2, 3
+    and r2, 1
+    set r3, 1
+    call emit_rex
+    mov r0, r4
+    call emit_u8
+    cmp r5, 0
+    jl emo_r_no_op2
+    mov r0, r5
+    call emit_u8
+emo_r_no_op2:
+    load r3, [V_MEM_VAL]
+    cmp r3, 0
+    jne emo_r_chk8
+    set r0, 0
+    mov r1, r6
+    set r2, 4
+    call emit_modrm
+    load r0, [V_MEM_SCALE]
+    load r1, [V_MEM_BASE]
+    set r2, 7
+    call emit_sib
+    jmp emo_done
+emo_r_chk8:
+    cmp r3, -128
+    jl emo_r_disp32
+    cmp r3, 127
+    jg emo_r_disp32
+    set r0, 1
+    mov r1, r6
+    set r2, 4
+    call emit_modrm
+    load r0, [V_MEM_SCALE]
+    load r1, [V_MEM_BASE]
+    set r2, 7
+    call emit_sib
+    mov r0, r3
+    and r0, 0xFF
+    call emit_u8
+    jmp emo_done
+emo_r_disp32:
+    set r0, 2
+    mov r1, r6
+    set r2, 4
+    call emit_modrm
+    load r0, [V_MEM_SCALE]
+    load r1, [V_MEM_BASE]
+    set r2, 7
+    call emit_sib
+    mov r0, r3
+    call emit_i32
+
+emo_done:
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_raw_ptr_op(r0=w, r1=op1, r2=op2_or_neg1, r3=reg_field, r4=ptr_hw)
+emit_raw_ptr_op:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+
+    mov r5, r1             // op1
+    mov r6, r2             // op2
+    mov r1, r3
+    shr r1, 3
+    and r1, 1              // rBit
+    set r2, 0              // xBit
+    push r3
+    mov r3, r4
+    shr r3, 3
+    and r3, 1              // bBit
+    call emit_rex
+    pop r3
+
+    mov r0, r5
+    call emit_u8
+    cmp r6, 0
+    jl erp_no_op2
+    mov r0, r6
+    call emit_u8
+erp_no_op2:
+    mov r2, r4
+    and r2, 7
+    cmp r2, 4
+    je erp_sib
+    cmp r2, 5
+    je erp_disp8
+    set r0, 0
+    mov r1, r3
+    call emit_modrm
+    jmp erp_done
+erp_sib:
+    set r0, 0
+    mov r1, r3
+    set r2, 4
+    call emit_modrm
+    set r0, 0x24
+    call emit_u8
+    jmp erp_done
+erp_disp8:
+    set r0, 1
+    mov r1, r3
+    set r2, 5
+    call emit_modrm
+    set r0, 0
+    call emit_u8
+erp_done:
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_set_reg(r0 = dst_hw, r1 = imm64)
+// Optimal x86-64 immediate loading:
+//   imm == 0           -> 2-3B `xor r32, r32` (0-cycle renamer zeroing!)
+//   0 < imm <= u32 max -> 5-6B `mov r32, imm32` (zero-extends! cuts RGBA colors 10B -> 5B!)
+//   -2^31 <= imm < 0   -> 7B   `mov r64, sign-ext imm32`
+//   else               -> 10B  `movabs r64, imm64`
+emit_set_reg:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    mov r4, r0             // dst_hw
+    mov r5, r1             // imm64
+
+    cmp r5, 0
+    je esr_zero
+
+    mov r0, r5
+    shr r0, 32
+    cmp r0, 0
+    je esr_u32
+
+    mov r0, r5
+    call fits_i32
+    cmp r0, 1
+    jne esr_64
+
+    // Negative signed i32 -> 7B REX.W C7 /0 imm32
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r4
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    set r0, 0xC7
+    call emit_u8
+    set r0, 3
+    set r1, 0
+    mov r2, r4
+    call emit_modrm
+    mov r0, r5
+    call emit_i32
+    jmp esr_done
+
+esr_zero:
+    cmp r4, 8
+    jl esr_z_lo
+    set r0, 0x45           // REX: R=1, B=1
+    call emit_u8
+esr_z_lo:
+    set r0, 0x31           // xor r/m32, r32
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r4
+    call emit_modrm
+    jmp esr_done
+
+esr_u32:
+    cmp r4, 8
+    jl esr_u32_lo
+    set r0, 0x41           // REX.B=1
+    call emit_u8
+esr_u32_lo:
+    mov r0, r4
+    and r0, 7
+    add r0, 0xB8
+    call emit_u8
+    mov r0, r5
+    call emit_i32
+    jmp esr_done
+
+esr_64:
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r4
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    mov r0, r4
+    and r0, 7
+    add r0, 0xB8
+    call emit_u8
+    mov r0, r5
+    call emit_i64
+esr_done:
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_load_rax_imm(r0 = imm64)
+emit_load_rax_imm:
+    push r0
+    push r1
+    mov r1, r0
+    set r0, 0
+    call emit_set_reg
+    pop r1
+    pop r0
+    ret
+
+// emit_load_rcx_imm(r0 = imm64)
+emit_load_rcx_imm:
+    push r0
+    push r1
+    mov r1, r0
+    set r0, 1
+    call emit_set_reg
+    pop r1
+    pop r0
+    ret
+
+// emit_load_op_into_hw(r0 = op_ptr, r1 = op_len, r2 = target_hw)
+emit_load_op_into_hw:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    mov r3, r0
+    mov r4, r1
+    call parse_reg_slice
+    cmp r0, 0
+    jl eloh_imm
+    // mov target_hw, src_hw
+    mov r1, r2
+    mov r2, r0
+    set r0, 0x89
+    call emit_alu_rr
+    jmp eloh_done
+eloh_imm:
+    mov r0, r3
+    mov r1, r4
+    call eval_expr
+    mov r1, r0
+    mov r0, r2
+    call emit_set_reg
+eloh_done:
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_alu_rr(r0 = op_byte, r1 = dst_hw, r2 = src_hw)
+emit_alu_rr:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    mov r4, r0             // op_byte
+    mov r5, r1             // dst_hw
+    mov r6, r2             // src_hw
+
+    set r0, 1
+    mov r1, r6
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    mov r3, r5
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+
+    mov r0, r4
+    call emit_u8
+
+    set r0, 3
+    mov r1, r6
+    mov r2, r5
+    call emit_modrm
+
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_alu_ri(r0 = reg_op_byte, r1 = imm_ext, r2 = dst_hw, r3 = imm64)
+// Optimizations:
+//   cmp rD, 0         -> 3B `test rD, rD` (macro-fuses with jcc!)
+//   -128 <= imm <= 127 -> 4B `REX.W 83 /ext imm8`
+//   fits i32          -> 7B `REX.W 81 /ext imm32`
+emit_alu_ri:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+    mov r4, r0             // reg_op_byte
+    mov r5, r1             // imm_ext
+    mov r6, r2             // dst_hw
+    mov r7, r3             // imm64
+
+    // Fast 3B `test rD, rD` for `cmp rD, 0`
+    cmp r4, 0x39
+    jne eari_chk_i8
+    cmp r7, 0
+    jne eari_chk_i8
+    set r0, 1
+    mov r1, r6
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    mov r3, r1
+    call emit_rex
+    set r0, 0x85
+    call emit_u8
+    set r0, 3
+    mov r1, r6
+    mov r2, r6
+    call emit_modrm
+    jmp eari_done
+
+eari_chk_i8:
+    cmp r7, -128
+    jl eari_chk_i32
+    cmp r7, 127
+    jg eari_chk_i32
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r6
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    set r0, 0x83
+    call emit_u8
+    set r0, 3
+    mov r1, r5
+    mov r2, r6
+    call emit_modrm
+    mov r0, r7
+    and r0, 0xFF
+    call emit_u8
+    jmp eari_done
+
+eari_chk_i32:
+    mov r0, r7
+    call fits_i32
+    cmp r0, 1
+    jne eari_64
+
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r6
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+
+    set r0, 0x81
+    call emit_u8
+
+    set r0, 3
+    mov r1, r5
+    mov r2, r6
+    call emit_modrm
+
+    mov r0, r7
+    call emit_i32
+    jmp eari_done
+
+eari_64:
+    mov r0, r7
+    call emit_load_rax_imm
+    mov r0, r4
+    mov r1, r6
+    set r2, 0
+    call emit_alu_rr
+
+eari_done:
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_call_label(r0 = label_z)
+emit_call_label:
+    push r0
+    push r1
+    push r2
+    mov r2, r0
+    set r0, 0xE8
+    call emit_u8
+    load r0, [V_PASS]
+    cmp r0, 1
+    jne ecl_p0
+    mov r0, r2
+    call lookup_label
+    cmp r1, 1
+    je ecl_found
+    set r0, STR_ERR_LBL
+    mov r1, r2
+    call fatal
+ecl_found:
+    load r1, [V_CODE_LEN]
+    add r1, 4
+    sub r0, r1
+    call emit_i32
+    jmp ecl_done
+ecl_p0:
+    set r0, 0
+    call emit_i32
+ecl_done:
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// emit_jmp_label(r0 = cond_byte_or_0, r1 = label_z)
+emit_jmp_label:
+    push r0
+    push r1
+    push r2
+    mov r2, r1             // label_z
+    cmp r0, 0
+    jne ejl_cond
+    set r0, 0xE9
+    call emit_u8
+    jmp ejl_disp
+ejl_cond:
+    push r0
+    set r0, 0x0F
+    call emit_u8
+    pop r0
+    call emit_u8
+ejl_disp:
+    load r0, [V_PASS]
+    cmp r0, 1
+    jne ejl_p0
+    mov r0, r2
+    call lookup_label
+    cmp r1, 1
+    je ejl_found
+    set r0, STR_ERR_LBL
+    mov r1, r2
+    call fatal
+ejl_found:
+    load r1, [V_CODE_LEN]
+    add r1, 4
+    sub r0, r1
+    call emit_i32
+    jmp ejl_done
+ejl_p0:
+    set r0, 0
+    call emit_i32
+ejl_done:
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// OPERAND & EXPRESSION PARSERS
+// ============================================================================
+
+// trim_slice(r0 = ptr, r1 = len) -> r0 = ptr, r1 = len
+trim_slice:
+    push r2
+ts_left:
+    cmp r1, 0
+    jle ts_right
+    loadb r2, [r0]
+    cmp r2, ' '
+    je ts_l_inc
+    cmp r2, '\t'
+    je ts_l_inc
+    cmp r2, '\r'
+    je ts_l_inc
+    jmp ts_right
+ts_l_inc:
+    inc r0
+    dec r1
+    jmp ts_left
+ts_right:
+    cmp r1, 0
+    jle ts_done
+    mov r2, r0
+    add r2, r1
+    dec r2
+    loadb r2, [r2]
+    cmp r2, ' '
+    je ts_r_dec
+    cmp r2, '\t'
+    je ts_r_dec
+    cmp r2, '\r'
+    je ts_r_dec
+    jmp ts_done
+ts_r_dec:
+    dec r1
+    jmp ts_right
+ts_done:
+    pop r2
+    ret
+
+// parse_reg_slice(r0 = ptr, r1 = len) -> r0 = hw_code (0..15) or -1
+parse_reg_slice:
+    push r1
+    push r2
+    call trim_slice
+    cmp r1, 2
+    jne prs_no
+    loadb r2, [r0]
+    cmp r2, 'r'
+    je prs_dig
+    cmp r2, 'R'
+    jne prs_no
+prs_dig:
+    loadb r2, [r0 + 1]
+    cmp r2, '0'
+    jl prs_no
+    cmp r2, '7'
+    jg prs_no
+    sub r2, '0'
+    add r2, REG_HW_TBL
+    loadb r0, [r2]
+    pop r2
+    pop r1
+    ret
+prs_no:
+    set r0, -1
+    pop r2
+    pop r1
+    ret
+
+// require_reg(r0 = ptr, r1 = len) -> r0 = hw_code
+require_reg:
+    call parse_reg_slice
+    cmp r0, 0
+    jge rr_ok
+    set r0, STR_ERR_REG
+    set r1, 0
+    call fatal
+rr_ok:
+    ret
+
+// parse_vreg_slice(r0 = ptr, r1 = len) -> r0 = 0..7 (xmm0..xmm7) or -1
+parse_vreg_slice:
+    push r1
+    push r2
+    call trim_slice
+    cmp r1, 2
+    jne pvs_no
+    loadb r2, [r0]
+    cmp r2, 'v'
+    je pvs_dig
+    cmp r2, 'V'
+    jne pvs_no
+pvs_dig:
+    loadb r2, [r0 + 1]
+    cmp r2, '0'
+    jl pvs_no
+    cmp r2, '7'
+    jg pvs_no
+    sub r2, '0'
+    mov r0, r2
+    pop r2
+    pop r1
+    ret
+pvs_no:
+    set r0, -1
+    pop r2
+    pop r1
+    ret
+
+// require_vreg(r0 = ptr, r1 = len) -> r0 = 0..7
+require_vreg:
+    call parse_vreg_slice
+    cmp r0, 0
+    jge rv_ok
+    set r0, STR_ERR_VREG
+    set r1, 0
+    call fatal
+rv_ok:
+    ret
+
+// unescape_one(r0 = ptr, r1 = end) -> r0 = byte, r1 = next_ptr
+unescape_one:
+    push r2
+    loadb r2, [r0]
+    inc r0
+    cmp r2, '\\'
+    jne uo_plain
+    cmp r0, r1
+    jge uo_plain
+    loadb r2, [r0]
+    inc r0
+    cmp r2, 'n'
+    je uo_n
+    cmp r2, 'r'
+    je uo_r
+    cmp r2, 't'
+    je uo_t
+    cmp r2, '0'
+    je uo_0
+    jmp uo_plain
+uo_n:
+    set r2, 10
+    jmp uo_plain
+uo_r:
+    set r2, 13
+    jmp uo_plain
+uo_t:
+    set r2, 9
+    jmp uo_plain
+uo_0:
+    set r2, 0
+uo_plain:
+    mov r1, r0
+    mov r0, r2
+    pop r2
+    ret
+
+// parse_int_atom(r0 = ptr, r1 = len) -> r0 = i64 val
+parse_int_atom:
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+
+    call trim_slice
+    storeb [TMP_NAME], 0
+    store [V_TEMP3], 0
+    cmp r1, 0
+    jle pia_err
+    cmp r1, 55
+    jle pia_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+pia_len_ok:
+
+    // Char literal: 'x' or '\n'
+    loadb r2, [r0]
+    cmp r2, '\''
+    jne pia_try_const
+    cmp r1, 3
+    jl pia_err
+    mov r3, r0
+    add r3, r1
+    dec r3
+    loadb r2, [r3]
+    cmp r2, '\''
+    jne pia_err
+    inc r0
+    mov r1, r3
+    call unescape_one
+    jmp pia_done
+
+pia_try_const:
+    // Fast path: if first char is '0'..'9' or '-', skip CONST_TBL lookup completely!
+    loadb r2, [r0]
+    cmp r2, '-'
+    je pia_fast_num
+    cmp r2, '0'
+    jl pia_do_const
+    cmp r2, '9'
+    jle pia_fast_num
+
+pia_do_const:
+    mov r2, TMP_NAME
+    call copy_slice_z
+    push r0
+    push r1
+    set r0, TMP_NAME
+    call lookup_const
+    cmp r1, 1
+    je pia_const_hit
+    pop r1
+    pop r0
+    jmp pia_parse_num
+
+pia_fast_num:
+    // Save slice start/len in case of invalid numeric literal error
+    store [V_TEMP2], r0
+    store [V_TEMP3], r1
+    jmp pia_parse_num
+
+pia_const_hit:
+    // Discard saved r0, r1 and return r0
+    add r2, 0
+    pop r3
+    pop r3
+    jmp pia_done
+
+pia_parse_num:
+    set r6, 0              // is_neg
+    loadb r2, [r0]
+    cmp r2, '-'
+    jne pia_check_base
+    set r6, 1
+    inc r0
+    dec r1
+    cmp r1, 0
+    jle pia_err
+
+pia_check_base:
+    // Check 0x / 0X / 0b / 0B
+    cmp r1, 2
+    jl pia_dec
+    loadb r2, [r0]
+    cmp r2, '0'
+    jne pia_dec
+    loadb r2, [r0 + 1]
+    cmp r2, 'x'
+    je pia_hex
+    cmp r2, 'X'
+    je pia_hex
+    cmp r2, 'b'
+    je pia_bin
+    cmp r2, 'B'
+    je pia_bin
+    jmp pia_dec
+
+pia_hex:
+    add r0, 2
+    sub r1, 2
+    cmp r1, 0
+    jle pia_err
+    set r3, 0              // acc
+    set r5, 0              // digit count
+pia_hex_loop:
+    cmp r1, 0
+    jle pia_num_end
+    loadb r2, [r0]
+    inc r0
+    dec r1
+    cmp r2, '_'
+    je pia_hex_loop
+    cmp r2, '0'
+    jl pia_err
+    cmp r2, '9'
+    jle pia_hex_09
+    cmp r2, 'a'
+    jl pia_hex_upper
+    cmp r2, 'f'
+    jg pia_err
+    sub r2, 'a'
+    add r2, 10
+    jmp pia_hex_acc
+pia_hex_upper:
+    cmp r2, 'A'
+    jl pia_err
+    cmp r2, 'F'
+    jg pia_err
+    sub r2, 'A'
+    add r2, 10
+    jmp pia_hex_acc
+pia_hex_09:
+    sub r2, '0'
+pia_hex_acc:
+    shl r3, 4
+    or r3, r2
+    inc r5
+    jmp pia_hex_loop
+
+pia_bin:
+    add r0, 2
+    sub r1, 2
+    cmp r1, 0
+    jle pia_err
+    set r3, 0
+    set r5, 0
+pia_bin_loop:
+    cmp r1, 0
+    jle pia_num_end
+    loadb r2, [r0]
+    inc r0
+    dec r1
+    cmp r2, '_'
+    je pia_bin_loop
+    cmp r2, '0'
+    jl pia_err
+    cmp r2, '1'
+    jg pia_err
+    sub r2, '0'
+    shl r3, 1
+    or r3, r2
+    inc r5
+    jmp pia_bin_loop
+
+pia_dec:
+    set r3, 0
+    set r5, 0
+pia_dec_loop:
+    cmp r1, 0
+    jle pia_num_end
+    loadb r2, [r0]
+    inc r0
+    dec r1
+    cmp r2, '_'
+    je pia_dec_loop
+    cmp r2, '0'
+    jl pia_err
+    cmp r2, '9'
+    jg pia_err
+    sub r2, '0'
+    mul r3, 10
+    add r3, r2
+    inc r5
+    jmp pia_dec_loop
+
+pia_num_end:
+    cmp r5, 0
+    je pia_err
+    mov r0, r3
+    cmp r6, 1
+    jne pia_done
+    neg r0
+    jmp pia_done
+
+pia_err:
+    load r1, [V_TEMP3]
+    cmp r1, 0
+    jle pia_err_show
+    load r0, [V_TEMP2]
+    set r2, TMP_NAME
+    call copy_slice_z
+pia_err_show:
+    set r0, STR_ERR_NUM
+    set r1, TMP_NAME
+    call fatal
+
+pia_done:
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    ret
+
+// eval_expr(r0 = ptr, r1 = len) -> r0 = i64 val
+// Evaluates flat left-to-right `+` and `-` expressions outside char literals.
+eval_expr:
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+
+    call trim_slice
+    mov r2, r0             // cur_start
+    mov r3, r0             // scan ptr
+    add r1, r0             // end ptr (r1)
+    set r4, 0              // acc
+    set r5, 0              // pending op: 0=first, 1='+', 2='-'
+    set r6, 0              // in_char
+    set r7, 0              // seen_non_ws in current atom
+
+ee_scan:
+    cmp r3, r1
+    jge ee_flush_last
+    loadb r0, [r3]
+    cmp r6, 1
+    jne ee_not_in_ch
+    cmp r0, '\\'
+    jne ee_ch_chk_end
+    add r3, 2
+    jmp ee_scan
+ee_ch_chk_end:
+    cmp r0, '\''
+    jne ee_ch_next
+    set r6, 0
+ee_ch_next:
+    inc r3
+    set r7, 1
+    jmp ee_scan
+
+ee_not_in_ch:
+    cmp r0, '\''
+    jne ee_chk_op
+    set r6, 1
+    set r7, 1
+    inc r3
+    jmp ee_scan
+
+ee_chk_op:
+    cmp r0, '+'
+    je ee_maybe_op
+    cmp r0, '-'
+    je ee_maybe_op
+    cmp r0, ' '
+    je ee_next
+    cmp r0, '\t'
+    je ee_next
+    set r7, 1
+ee_next:
+    inc r3
+    jmp ee_scan
+
+ee_maybe_op:
+    cmp r7, 0
+    je ee_unary
+    // Flush atom [r2 .. r3)
+    push r0
+    push r1
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call parse_int_atom
+    cmp r5, 0
+    je ee_set_first
+    cmp r5, 1
+    je ee_do_add
+    sub r4, r0
+    jmp ee_after_apply
+ee_set_first:
+    mov r4, r0
+    jmp ee_after_apply
+ee_do_add:
+    add r4, r0
+ee_after_apply:
+    pop r1
+    pop r0
+    cmp r0, '+'
+    jne ee_op_sub
+    set r5, 1
+    jmp ee_op_adv
+ee_op_sub:
+    set r5, 2
+ee_op_adv:
+    inc r3
+    mov r2, r3
+    set r7, 0
+    jmp ee_scan
+
+ee_unary:
+    set r7, 1
+    inc r3
+    jmp ee_scan
+
+ee_flush_last:
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call parse_int_atom
+    cmp r5, 0
+    je ee_last_first
+    cmp r5, 1
+    je ee_last_add
+    sub r4, r0
+    jmp ee_ret
+ee_last_first:
+    mov r4, r0
+    jmp ee_ret
+ee_last_add:
+    add r4, r0
+ee_ret:
+    mov r0, r4
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    ret
+
+// parse_mem_slice(r0 = ptr, r1 = len) -> r0 = 1 if mem else 0
+// Sets V_MEM_KIND, V_MEM_BASE, V_MEM_VAL
+parse_mem_slice:
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+
+    call trim_slice
+    cmp r1, 3
+    jl pms_no
+    loadb r2, [r0]
+    cmp r2, '['
+    jne pms_no
+    mov r3, r0
+    add r3, r1
+    dec r3
+    loadb r2, [r3]
+    cmp r2, ']'
+    jne pms_no
+
+    // Inner slice: [r0+1 .. r0+r1-1)
+    inc r0
+    sub r1, 2
+    call trim_slice
+    cmp r1, 0
+    jle pms_err
+
+    // Check if inner starts with register r0..r7
+    cmp r1, 2
+    jl pms_direct
+    mov r4, r0
+    mov r5, r1
+    set r1, 2
+    call parse_reg_slice
+    cmp r0, 0
+    jl pms_direct_restore
+
+    // Verify char after register (if any) is ws, '*', '+', or '-'
+    mov r2, r0             // hw code
+    mov r0, r4
+    mov r1, r5
+    store [V_MEM_SCALE], 0
+    cmp r1, 2
+    je pms_reg_only
+    loadb r3, [r0 + 2]
+    cmp r3, ' '
+    je pms_reg_with_rest
+    cmp r3, '\t'
+    je pms_reg_with_rest
+    cmp r3, '*'
+    je pms_reg_with_rest
+    cmp r3, '+'
+    je pms_reg_with_rest
+    cmp r3, '-'
+    je pms_reg_with_rest
+    // Identifier starting with r0..r7 like `r0_val` -> treat as direct const expr!
+    jmp pms_direct
+
+pms_reg_only:
+    store [V_MEM_KIND], 1
+    store [V_MEM_BASE], r2
+    store [V_MEM_SCALE], 0
+    store [V_MEM_VAL], 0
+    jmp pms_yes
+
+pms_reg_with_rest:
+    store [V_MEM_KIND], 1
+    store [V_MEM_BASE], r2
+    add r0, 2
+    sub r1, 2
+    call trim_slice
+    cmp r1, 0
+    jne pms_chk_scale
+    store [V_MEM_VAL], 0
+    jmp pms_yes
+pms_chk_scale:
+    loadb r3, [r0]
+    cmp r3, '*'
+    jne pms_reg_op
+    inc r0
+    dec r1
+    call trim_slice
+    cmp r1, 0
+    jle pms_err
+    loadb r3, [r0]
+    inc r0
+    dec r1
+    cmp r3, '1'
+    je pms_sc_1
+    cmp r3, '2'
+    je pms_sc_2
+    cmp r3, '4'
+    je pms_sc_4
+    cmp r3, '8'
+    je pms_sc_8
+    jmp pms_err
+pms_sc_1:
+    store [V_MEM_SCALE], 0
+    jmp pms_after_scale
+pms_sc_2:
+    store [V_MEM_SCALE], 1
+    jmp pms_after_scale
+pms_sc_4:
+    store [V_MEM_SCALE], 2
+    jmp pms_after_scale
+pms_sc_8:
+    store [V_MEM_SCALE], 3
+pms_after_scale:
+    call trim_slice
+    cmp r1, 0
+    jne pms_reg_op
+    store [V_MEM_VAL], 0
+    jmp pms_yes
+pms_reg_op:
+    loadb r3, [r0]
+    inc r0
+    dec r1
+    cmp r3, '+'
+    je pms_reg_plus
+    cmp r3, '-'
+    jne pms_err
+    call eval_expr
+    neg r0
+    store [V_MEM_VAL], r0
+    jmp pms_yes
+pms_reg_plus:
+    call eval_expr
+    store [V_MEM_VAL], r0
+    jmp pms_yes
+
+pms_direct_restore:
+    mov r0, r4
+    mov r1, r5
+pms_direct:
+    call eval_expr
+    store [V_MEM_KIND], 0
+    store [V_MEM_BASE], 0
+    store [V_MEM_VAL], r0
+
+pms_yes:
+    set r0, 1
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    ret
+
+pms_no:
+    set r0, 0
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    ret
+
+pms_err:
+    set r0, STR_ERR_MEM
+    set r1, 0
+    call fatal
+
+// require_mem(r0 = ptr, r1 = len)
+require_mem:
+    call parse_mem_slice
+    cmp r0, 1
+    je rm_ok
+    set r0, STR_ERR_MEM
+    set r1, 0
+    call fatal
+rm_ok:
+    ret
+
+// split_operands(r0 = ptr, r1 = len)
+// Splits up to 3 comma-separated operands into V_OP0/1/2_PTR/LEN and V_OP_CNT
+split_operands:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+
+    store [V_OP_CNT], 0
+    store [V_OP0_LEN], 0
+    store [V_OP1_LEN], 0
+    store [V_OP2_LEN], 0
+    call trim_slice
+    cmp r1, 0
+    jle so_done
+
+    mov r2, r0             // seg_start
+    mov r3, r0             // scan
+    mov r4, r0
+    add r4, r1             // end
+    set r5, 0              // in_str
+    set r6, 0              // in_char
+    set r7, 0              // bracket_depth
+
+so_loop:
+    cmp r3, r4
+    jge so_flush_last
+    loadb r0, [r3]
+    cmp r5, 1
+    jne so_chk_ch
+    cmp r0, '\\'
+    jne so_str_end
+    add r3, 2
+    jmp so_loop
+so_str_end:
+    cmp r0, '"'
+    jne so_next
+    set r5, 0
+    jmp so_next
+
+so_chk_ch:
+    cmp r6, 1
+    jne so_normal
+    cmp r0, '\\'
+    jne so_ch_end
+    add r3, 2
+    jmp so_loop
+so_ch_end:
+    cmp r0, '\''
+    jne so_next
+    set r6, 0
+    jmp so_next
+
+so_normal:
+    cmp r0, '"'
+    je so_enter_str
+    cmp r0, '\''
+    je so_enter_ch
+    cmp r0, '['
+    je so_br_inc
+    cmp r0, ']'
+    je so_br_dec
+    cmp r0, ','
+    jne so_next
+    cmp r7, 0
+    jne so_next
+    // Record operand [r2 .. r3)
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call record_operand
+    inc r3
+    mov r2, r3
+    jmp so_loop
+
+so_enter_str:
+    set r5, 1
+    jmp so_next
+so_enter_ch:
+    set r6, 1
+    jmp so_next
+so_br_inc:
+    inc r7
+    jmp so_next
+so_br_dec:
+    dec r7
+so_next:
+    inc r3
+    jmp so_loop
+
+so_flush_last:
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call record_operand
+
+so_done:
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// record_operand(r0 = ptr, r1 = len)
+record_operand:
+    push r0
+    push r1
+    push r2
+    call trim_slice
+    cmp r1, 0
+    jle ro_done
+    load r2, [V_OP_CNT]
+    cmp r2, 0
+    je ro_0
+    cmp r2, 1
+    je ro_1
+    cmp r2, 2
+    je ro_2
+    jmp ro_done
+ro_0:
+    store [V_OP0_PTR], r0
+    store [V_OP0_LEN], r1
+    jmp ro_inc
+ro_1:
+    store [V_OP1_PTR], r0
+    store [V_OP1_LEN], r1
+    jmp ro_inc
+ro_2:
+    store [V_OP2_PTR], r0
+    store [V_OP2_LEN], r1
+ro_inc:
+    inc r2
+    store [V_OP_CNT], r2
+ro_done:
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// TWO-PASS COMPILER & BINARY INSPECTOR
+// ============================================================================
+
+compile_program:
+    store [V_LABEL_CNT], 0
+    set r0, LABEL_TBL
+    call clear_hash_tbl
+    store [V_PASS], 0
+    store [V_INSPECT], 0
+    call compile_pass
+
+    store [V_PASS], 1
+    load r0, [V_MODE]
+    cmp r0, 3
+    jne cp_no_insp
+    store [V_INSPECT], 1
+    jmp cp_p2
+cp_no_insp:
+    store [V_INSPECT], 0
+cp_p2:
+    call compile_pass
+    ret
+
+compile_pass:
+    store [V_CODE_LEN], 0
+    store [V_CONST_CNT], 0
+    set r0, CONST_TBL
+    call clear_hash_tbl
+    store [V_DATA_ORG], DEFAULT_ORG
+    store [V_SUBSYSTEM], 3
+    store [V_DATA_BLOB_LEN], 0
+    store [V_SRC_POS], 0
+    store [V_LINE_NUM], 0
+    store [V_INSTR_CNT], 0
+
+    // 1. Emit __stone_main prologue
+    set r0, RT_PROLOG_A
+    set r1, RT_PROLOG_A_len
+    call emit_blob
+
+    load r0, [V_CODE_LEN]
+    store [V_STATIC_PATCH], r0
+    set r0, 0
+    call emit_i32
+
+    set r0, RT_PROLOG_B
+    set r1, RT_PROLOG_B_len
+    call emit_blob
+
+    load r0, [V_CODE_LEN]
+    store [V_USER_CODE_START], r0
+
+    // 2. Process SRC_BUF line by line
+cp_line_loop:
+    load r0, [V_SRC_POS]
+    load r1, [V_SRC_LEN]
+    cmp r0, r1
+    jge cp_after_lines
+
+    load r2, [V_LINE_NUM]
+    inc r2
+    store [V_LINE_NUM], r2
+
+    call read_clean_line
+    load r0, [V_LINE_LEN]
+    cmp r0, 0
+    je cp_line_loop
+
+    call process_line
+    jmp cp_line_loop
+
+cp_after_lines:
+    load r0, [V_CODE_LEN]
+    store [V_USER_CODE_END], r0
+
+    // Fallthrough: mov rax, rbx (return r0)
+    set r0, 0x89
+    set r1, 0
+    set r2, 3
+    call emit_alu_rr
+
+    // 3. Emit __epilogue
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_epi
+    set r0, LBL_EPILOGUE
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_epi:
+    set r0, RT_EPILOG
+    set r1, RT_EPILOG_len
+    call emit_blob
+
+    // 4. Emit Built-in Runtime Subroutines
+    // __rt_write
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtw
+    set r0, LBL_RT_WRITE
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtw:
+    set r0, RT_WRITE_1
+    set r1, RT_WRITE_1_len
+    call emit_blob
+    set r0, RT_WRITE_2
+    set r1, RT_WRITE_2_len
+    call emit_blob
+
+    // __rt_putc
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtputc
+    set r0, LBL_RT_PUTC
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtputc:
+    set r0, RT_PUTC_A
+    set r1, RT_PUTC_A_len
+    call emit_blob
+    set r0, LBL_RT_WRITE
+    call emit_call_label
+    set r0, RT_PUTC_B
+    set r1, RT_PUTC_B_len
+    call emit_blob
+
+    // __rt_prints
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtps
+    set r0, LBL_RT_PRINTS
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtps:
+    set r0, RT_PRINTS_A
+    set r1, RT_PRINTS_A_len
+    call emit_blob
+    set r0, LBL_RT_WRITE
+    call emit_call_label
+    set r0, 0xC3
+    call emit_u8
+
+    // __rt_print_int
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtpi
+    set r0, LBL_RT_PRINTI
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtpi:
+    set r0, RT_PRINTI_1
+    set r1, RT_PRINTI_1_len
+    call emit_blob
+    set r0, RT_PRINTI_2
+    set r1, RT_PRINTI_2_len
+    call emit_blob
+    set r0, RT_PRINTI_3
+    set r1, RT_PRINTI_3_len
+    call emit_blob
+    set r0, LBL_RT_WRITE
+    call emit_call_label
+    set r0, RT_PRINTI_B
+    set r1, RT_PRINTI_B_len
+    call emit_blob
+
+    // __rt_print_hex
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtpx
+    set r0, LBL_RT_PRINTX
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtpx:
+    set r0, RT_PRINTX_1
+    set r1, RT_PRINTX_1_len
+    call emit_blob
+    set r0, RT_PRINTX_2
+    set r1, RT_PRINTX_2_len
+    call emit_blob
+    set r0, LBL_RT_WRITE
+    call emit_call_label
+    set r0, RT_PRINTX_B
+    set r1, RT_PRINTX_B_len
+    call emit_blob
+
+    // __rt_print_bin
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtpb
+    set r0, LBL_RT_PRINTB
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtpb:
+    set r0, RT_PRINTB_1
+    set r1, RT_PRINTB_1_len
+    call emit_blob
+    set r0, RT_PRINTB_2
+    set r1, RT_PRINTB_2_len
+    call emit_blob
+    set r0, LBL_RT_WRITE
+    call emit_call_label
+    set r0, RT_PRINTB_B
+    set r1, RT_PRINTB_B_len
+    call emit_blob
+
+    // __rt_sys
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtsys
+    set r0, LBL_RT_SYS
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtsys:
+    set r0, RT_SYS_1
+    set r1, RT_SYS_1_len
+    call emit_blob
+    set r0, RT_SYS_2
+    set r1, RT_SYS_2_len
+    call emit_blob
+
+    // __rt_callwin
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtcw
+    set r0, LBL_RT_CALLWIN
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtcw:
+    set r0, RT_SYS_1
+    set r1, RT_SYS_1_len
+    call emit_blob
+    set r0, RT_CALLWIN_2
+    set r1, RT_CALLWIN_2_len
+    call emit_blob
+
+    // __rt_callwinx (up to 14 Win64 args from RAM array!)
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtcwx
+    set r0, LBL_RT_CALLWINX
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtcwx:
+    set r0, RT_CALLWINX_1
+    set r1, RT_CALLWINX_1_len
+    call emit_blob
+    set r0, RT_CALLWINX_2
+    set r1, RT_CALLWINX_2_len
+    call emit_blob
+
+    // __rt_cbwrap (Win64 -> Stone callback trampoline!)
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtcbw
+    set r0, LBL_RT_CBWRAP
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtcbw:
+    set r0, RT_CBWRAP_1
+    set r1, RT_CBWRAP_1_len
+    call emit_blob
+    set r0, RT_CBWRAP_2
+    set r1, RT_CBWRAP_2_len
+    call emit_blob
+    set r0, RT_CBWRAP_3
+    set r1, RT_CBWRAP_3_len
+    call emit_blob
+
+    // __rt_jitcall
+    load r0, [V_PASS]
+    cmp r0, 0
+    jne cp_emit_rtjit
+    set r0, LBL_RT_JITCALL
+    load r1, [V_CODE_LEN]
+    call define_label
+cp_emit_rtjit:
+    set r0, RT_JITCALL
+    set r1, RT_JITCALL_len
+    call emit_blob
+
+    // 5. Append Static Data Table and patch prologue lea rel32
+    load r0, [V_STATIC_PATCH]
+    load r1, [V_CODE_LEN]
+    mov r2, r0
+    add r2, 4
+    sub r1, r2
+    call patch_i32
+
+    set r0, DATA_BLOB
+    load r1, [V_DATA_BLOB_LEN]
+    call emit_blob
+    set r0, 0
+    call emit_i32
+    set r0, 0
+    call emit_i32
+    ret
+
+// read_clean_line: reads next line from SRC_BUF[V_SRC_POS..], strips comments
+// outside strings/chars, trims into LINE_BUF, sets V_LINE_LEN.
+read_clean_line:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+
+    load r0, [V_SRC_POS]
+    load r1, [V_SRC_LEN]
+    mov r2, r0             // line start in SRC_BUF
+
+rcl_find_nl:
+    cmp r0, r1
+    jge rcl_found_end
+    mov r3, SRC_BUF
+    add r3, r0
+    loadb r4, [r3]
+    cmp r4, 10             // '\n'
+    je rcl_found_nl
+    inc r0
+    jmp rcl_find_nl
+
+rcl_found_nl:
+    mov r3, r0             // line end (exclusive of '\n')
+    inc r0                 // advance past '\n'
+    store [V_SRC_POS], r0
+    jmp rcl_strip
+
+rcl_found_end:
+    mov r3, r0
+    store [V_SRC_POS], r0
+
+rcl_strip:
+    // Scan SRC_BUF[r2..r3), stop at ';', '#', or '//' outside quotes
+    mov r0, r2             // scan idx
+    set r4, 0              // in_str
+    set r5, 0              // in_char
+rcl_s_loop:
+    cmp r0, r3
+    jge rcl_s_done
+    mov r6, SRC_BUF
+    add r6, r0
+    loadb r1, [r6]
+    cmp r4, 1
+    jne rcl_s_chk_ch
+    cmp r1, '\\'
+    jne rcl_s_str_end
+    add r0, 2
+    jmp rcl_s_loop
+rcl_s_str_end:
+    cmp r1, '"'
+    jne rcl_s_next
+    set r4, 0
+    jmp rcl_s_next
+rcl_s_chk_ch:
+    cmp r5, 1
+    jne rcl_s_norm
+    cmp r1, '\\'
+    jne rcl_s_ch_end
+    add r0, 2
+    jmp rcl_s_loop
+rcl_s_ch_end:
+    cmp r1, '\''
+    jne rcl_s_next
+    set r5, 0
+    jmp rcl_s_next
+rcl_s_norm:
+    cmp r1, '"'
+    je rcl_enter_s
+    cmp r1, '\''
+    je rcl_enter_c
+    cmp r1, ';'
+    je rcl_s_done
+    cmp r1, '#'
+    je rcl_s_done
+    cmp r1, '/'
+    jne rcl_s_next
+    mov r6, r0
+    inc r6
+    cmp r6, r3
+    jge rcl_s_next
+    add r6, SRC_BUF
+    loadb r1, [r6]
+    cmp r1, '/'
+    je rcl_s_done
+    jmp rcl_s_next
+rcl_enter_s:
+    set r4, 1
+    jmp rcl_s_next
+rcl_enter_c:
+    set r5, 1
+rcl_s_next:
+    inc r0
+    jmp rcl_s_loop
+
+rcl_s_done:
+    // Clean slice is SRC_BUF[r2..r0)
+    mov r1, r0
+    sub r1, r2
+    mov r0, r2
+    add r0, SRC_BUF
+    call trim_slice
+    cmp r1, 1023
+    jle rcl_len_ok
+    set r0, STR_ERR_LONG
+    set r1, 0
+    call fatal
+rcl_len_ok:
+    store [V_LINE_LEN], r1
+    set r2, LINE_BUF
+    call copy_slice_z
+
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// process_line: handles optional label, directives, or instruction in LINE_BUF
+process_line:
+    set r0, LINE_BUF
+    load r1, [V_LINE_LEN]
+
+    // Check if starts with label `ident:`
+    mov r2, r0
+    mov r3, r0
+    add r3, r1
+pl_lbl_scan:
+    cmp r2, r3
+    jge pl_no_lbl
+    loadb r4, [r2]
+    cmp r4, ':'
+    je pl_has_lbl
+    cmp r4, ' '
+    je pl_no_lbl
+    cmp r4, '\t'
+    je pl_no_lbl
+    cmp r4, '"'
+    je pl_no_lbl
+    cmp r4, '\''
+    je pl_no_lbl
+    inc r2
+    jmp pl_lbl_scan
+
+pl_has_lbl:
+    // Label name is [r0 .. r2)
+    mov r5, r2
+    sub r5, r0
+    cmp r5, 0
+    jle pl_no_lbl
+    cmp r5, 55
+    jle pl_lbl_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+pl_lbl_len_ok:
+    push r0
+    push r1
+    push r2
+    push r3
+    mov r1, r5
+    set r2, TMP_NAME
+    call copy_slice_z
+
+    load r4, [V_PASS]
+    cmp r4, 0
+    jne pl_lbl_p1
+    set r0, TMP_NAME
+    load r1, [V_CODE_LEN]
+    call define_label
+    jmp pl_lbl_after_def
+
+pl_lbl_p1:
+    load r4, [V_INSPECT]
+    cmp r4, 1
+    jne pl_lbl_after_def
+    prints STR_INSP_LBL
+    prints TMP_NAME
+    prints STR_AT_HEX
+    load r0, [V_CODE_LEN]
+    load r1, [V_USER_CODE_START]
+    sub r0, r1
+    call print_hex_u16
+    putc '\n'
+
+pl_lbl_after_def:
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+
+    // Remainder after ':' -> copy into LINE_BUF
+    inc r2
+    mov r1, r3
+    sub r1, r2
+    mov r0, r2
+    call trim_slice
+    store [V_LINE_LEN], r1
+    cmp r1, 0
+    je pl_done
+    set r2, LINE_BUF
+    call copy_slice_z
+    set r0, LINE_BUF
+    load r1, [V_LINE_LEN]
+
+pl_no_lbl:
+    // Split mnemonic (first whitespace-delimited token) and rest
+    mov r2, r0
+    mov r3, r0
+    add r3, r1
+pl_mn_scan:
+    cmp r2, r3
+    jge pl_mn_end
+    loadb r4, [r2]
+    cmp r4, ' '
+    je pl_mn_end
+    cmp r4, '\t'
+    je pl_mn_end
+    inc r2
+    jmp pl_mn_scan
+
+pl_mn_end:
+    mov r5, r2
+    sub r5, r0             // mn_len
+    cmp r5, 55
+    jle pl_mn_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+pl_mn_len_ok:
+    store [V_MN_LEN], r5
+    store [MN_BUF], 0      // zero all 8 bytes for packed u64 dispatch!
+    push r2
+    push r3
+    mov r1, r5
+    set r2, MN_BUF
+    call copy_lower_z
+    pop r3
+    pop r2
+
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call trim_slice
+    store [V_REST_PTR], r0
+    store [V_REST_LEN], r1
+
+    // Fast packed u64 directive check: const, org, data, bytes, subsystem
+    load r1, [V_MN_LEN]
+    cmp r1, 9
+    jne pl_chk_dir8
+    load r0, [MN_BUF]
+    cmp r0, K_SUBSYSTEM
+    jne pl_not_dir
+    loadb r0, [MN_BUF + 8]
+    cmp r0, 'm'
+    je dir_subsystem
+    jmp pl_not_dir
+pl_chk_dir8:
+    cmp r1, 8
+    jg pl_not_dir
+    load r0, [MN_BUF]
+    cmp r0, K_CONST
+    je dir_const
+    cmp r0, K_ORG
+    je dir_org
+    cmp r0, K_DATA
+    je dir_data
+    cmp r0, K_BYTES
+    je dir_bytes
+pl_not_dir:
+
+    // Regular instruction -> record start code offset, dispatch, inspect!
+    load r0, [V_CODE_LEN]
+    store [V_LINE_CODE_START], r0
+
+    load r0, [V_REST_PTR]
+    load r1, [V_REST_LEN]
+    call split_operands
+
+    call dispatch_instr
+
+    load r0, [V_INSPECT]
+    cmp r0, 1
+    jne pl_done
+    call inspect_print_line
+    load r0, [V_INSTR_CNT]
+    inc r0
+    store [V_INSTR_CNT], r0
+
+pl_done:
+    ret
+
+// --- Directives ---
+// Helper: parse_dir_name_and_rhs -> puts name in TMP_NAME, returns rhs in r0=ptr, r1=len
+parse_dir_name_rhs:
+    load r0, [V_REST_PTR]
+    load r1, [V_REST_LEN]
+    mov r2, r0
+    mov r3, r0
+    add r3, r1
+pdn_scan:
+    cmp r2, r3
+    jge pdn_end
+    loadb r4, [r2]
+    cmp r4, ' '
+    je pdn_end
+    cmp r4, '\t'
+    je pdn_end
+    cmp r4, '='
+    je pdn_end
+    inc r2
+    jmp pdn_scan
+pdn_end:
+    mov r5, r2
+    sub r5, r0
+    cmp r5, 0
+    jg pdn_ok
+    set r0, STR_ERR_SYN
+    set r1, 0
+    call fatal
+pdn_ok:
+    cmp r5, 50
+    jle pdn_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+pdn_len_ok:
+    push r2
+    push r3
+    mov r1, r5
+    set r2, DIR_NAME
+    call copy_slice_z
+    pop r3
+    pop r2
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call trim_slice
+    cmp r1, 0
+    jle pdn_ret
+    loadb r4, [r0]
+    cmp r4, '='
+    jne pdn_ret
+    inc r0
+    dec r1
+    call trim_slice
+pdn_ret:
+    ret
+
+dir_const:
+    call parse_dir_name_rhs
+    call eval_expr
+    mov r1, r0
+    set r0, DIR_NAME
+    call define_const
+    ret
+
+dir_org:
+    load r0, [V_REST_PTR]
+    load r1, [V_REST_LEN]
+    call eval_expr
+    store [V_DATA_ORG], r0
+    ret
+
+dir_subsystem:
+    load r0, [V_REST_PTR]
+    load r1, [V_REST_LEN]
+    cmp r1, 1
+    jl dsub_cui
+    loadb r2, [r0]
+    cmp r2, 'g'
+    je dsub_gui
+    cmp r2, 'G'
+    je dsub_gui
+dsub_cui:
+    store [V_SUBSYSTEM], 3
+    ret
+dsub_gui:
+    store [V_SUBSYSTEM], 2
+    ret
+
+// append_data_blob_entry(r0 = org_addr, r1 = buf_ptr, r2 = byte_len)
+append_data_blob:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    load r3, [V_DATA_BLOB_LEN]
+    mov r4, r3
+    add r4, 8
+    add r4, r2
+    cmp r4, 0x3FFF0
+    jle adb_room_ok
+    set r0, STR_ERR_DATAFULL
+    set r1, 0
+    call fatal
+adb_room_ok:
+    add r3, DATA_BLOB
+    stored [r3], r0
+    stored [r3 + 4], r2
+    add r3, 8
+    mov r4, r2
+adb_loop:
+    cmp r4, 0
+    jle adb_done
+    loadb r0, [r1]
+    storeb [r3], r0
+    inc r1
+    inc r3
+    dec r4
+    jmp adb_loop
+adb_done:
+    load r3, [V_DATA_BLOB_LEN]
+    add r3, 8
+    add r3, r2
+    store [V_DATA_BLOB_LEN], r3
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// append_len_suffix(DIR_NAME -> TMP_NAME2 = "<name>_len")
+make_len_name:
+    push r0
+    push r1
+    push r2
+    set r0, DIR_NAME
+    set r1, TMP_NAME2
+mln_loop:
+    loadb r2, [r0]
+    cmp r2, 0
+    je mln_sfx
+    storeb [r1], r2
+    inc r0
+    inc r1
+    jmp mln_loop
+mln_sfx:
+    storeb [r1], '_'
+    storeb [r1 + 1], 'l'
+    storeb [r1 + 2], 'e'
+    storeb [r1 + 3], 'n'
+    storeb [r1 + 4], 0
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+dir_data:
+    call parse_dir_name_rhs
+    cmp r1, 2
+    jl dd_err
+    loadb r2, [r0]
+    cmp r2, '"'
+    jne dd_err
+    mov r3, r0
+    add r3, r1
+    dec r3
+    loadb r2, [r3]
+    cmp r2, '"'
+    jne dd_err
+
+    // Unescape [r0+1 .. r3) into TMP_STR
+    inc r0
+    set r4, TMP_STR
+    set r5, 0              // string len (without NUL)
+dd_loop:
+    cmp r0, r3
+    jge dd_done_str
+    mov r1, r3
+    call unescape_one
+    storeb [r4], r0
+    mov r0, r1
+    inc r4
+    inc r5
+    jmp dd_loop
+
+dd_done_str:
+    storeb [r4], 0         // NUL terminator
+    load r6, [V_DATA_ORG]
+    set r0, DIR_NAME
+    mov r1, r6
+    call define_const
+
+    call make_len_name
+    set r0, TMP_NAME2
+    mov r1, r5
+    call define_const
+
+    mov r2, r5
+    inc r2                 // total bytes including NUL
+    mov r0, r6
+    set r1, TMP_STR
+    call append_data_blob
+
+    add r6, r2
+    store [V_DATA_ORG], r6
+    ret
+
+dd_err:
+    set r0, STR_ERR_SYN
+    set r1, 0
+    call fatal
+
+dir_bytes:
+    call parse_dir_name_rhs
+    // Parse comma-separated byte expressions into TMP_STR
+    mov r2, r0             // seg start
+    mov r3, r0             // scan
+    mov r4, r0
+    add r4, r1             // end
+    set r5, 0              // count
+    set r6, TMP_STR        // write ptr
+db_loop:
+    cmp r3, r4
+    jge db_last
+    loadb r0, [r3]
+    cmp r0, ','
+    je db_item
+    inc r3
+    jmp db_loop
+db_item:
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call trim_slice
+    cmp r1, 0
+    je db_next
+    call eval_expr
+    and r0, 0xFF
+    storeb [r6], r0
+    inc r6
+    inc r5
+db_next:
+    inc r3
+    mov r2, r3
+    jmp db_loop
+db_last:
+    mov r0, r2
+    mov r1, r3
+    sub r1, r2
+    call trim_slice
+    cmp r1, 0
+    je db_finish
+    call eval_expr
+    and r0, 0xFF
+    storeb [r6], r0
+    inc r6
+    inc r5
+db_finish:
+    load r7, [V_DATA_ORG]
+    set r0, DIR_NAME
+    mov r1, r7
+    call define_const
+    call make_len_name
+    set r0, TMP_NAME2
+    mov r1, r5
+    call define_const
+    mov r0, r7
+    set r1, TMP_STR
+    mov r2, r5
+    call append_data_blob
+    add r7, r5
+    store [V_DATA_ORG], r7
+    ret
+
+// ============================================================================
+// INSTRUCTION DISPATCHER (Packed 64-bit Integer Keys — Frequency-Ordered!)
+// ============================================================================
+dispatch_instr:
+    load r1, [V_MN_LEN]
+    cmp r1, 8
+    jg disp_unknown
+    load r0, [MN_BUF]
+
+    // Top-frequency instructions first (1 register cmp each, 0 function calls!)
+    cmp r0, K_SET
+    je ins_set
+    cmp r0, K_CALL
+    je ins_call
+    cmp r0, K_CMP
+    je ins_cmp
+    cmp r0, K_MOV
+    je ins_mov
+    cmp r0, K_LOAD
+    je ins_load
+    cmp r0, K_POP
+    je ins_pop
+    cmp r0, K_PUSH
+    je ins_push
+    cmp r0, K_JE
+    je ins_je
+    cmp r0, K_JMP
+    je ins_jmp
+    cmp r0, K_RET
+    je ins_ret
+    cmp r0, K_STORE
+    je ins_store
+    cmp r0, K_ADD
+    je ins_add
+    cmp r0, K_INC
+    je ins_inc
+    cmp r0, K_JNE
+    je ins_jne
+    cmp r0, K_LOADB
+    je ins_loadb
+    cmp r0, K_STOREB
+    je ins_storeb
+    cmp r0, K_DEC
+    je ins_dec
+    cmp r0, K_SUB
+    je ins_sub
+    cmp r0, K_AND
+    je ins_and
+    cmp r0, K_OR
+    je ins_or
+    cmp r0, K_XOR
+    je ins_xor
+    cmp r0, K_SHL
+    je ins_shl
+    cmp r0, K_SHR
+    je ins_shr
+    cmp r0, K_MUL
+    je ins_mul
+    cmp r0, K_LOADD
+    je ins_loadd
+    cmp r0, K_STORED
+    je ins_stored
+    cmp r0, K_STOREW
+    je ins_storew
+    cmp r0, K_JLE
+    je ins_jle
+    cmp r0, K_JL
+    je ins_jl
+    cmp r0, K_JGE
+    je ins_jge
+    cmp r0, K_JG
+    je ins_jg
+    cmp r0, K_PTR
+    je ins_ptr
+    cmp r0, K_PEEKB
+    je ins_peekb
+    cmp r0, K_POKEB
+    je ins_pokeb
+    cmp r0, K_PEEKD
+    je ins_peekd
+    cmp r0, K_POKED
+    je ins_poked
+    cmp r0, K_PEEKQ
+    je ins_peekq
+    cmp r0, K_POKEQ
+    je ins_pokeq
+    cmp r0, K_FILLB
+    je ins_fillb
+    cmp r0, K_FILLD
+    je ins_filld
+    cmp r0, K_FILLQ
+    je ins_fillq
+    cmp r0, K_BLIT
+    je ins_blit
+    cmp r0, K_CMOVE
+    je ins_cmove
+    cmp r0, K_CMOVNE
+    je ins_cmovne
+    cmp r0, K_CMOVL
+    je ins_cmovl
+    cmp r0, K_CMOVG
+    je ins_cmovg
+    cmp r0, K_RDTSC
+    je ins_rdtsc
+    cmp r0, K_FNPTR
+    je ins_fnptr
+    cmp r0, K_CALLWIN
+    je ins_callwin
+    cmp r0, K_CALLWINX
+    je ins_callwinx
+    cmp r0, K_CBWRAP
+    je ins_cbwrap
+    cmp r0, K_VLOAD
+    je ins_vload
+    cmp r0, K_VSTORE
+    je ins_vstore
+    cmp r0, K_VMOVD
+    je ins_vmovd
+    cmp r0, K_VSPLATD
+    je ins_vsplatd
+    cmp r0, K_VMOV
+    je ins_vmov
+    cmp r0, K_VPADDUSB
+    je ins_vpaddusb
+    cmp r0, K_VPSUBUSB
+    je ins_vpsubusb
+    cmp r0, K_VPAVGB
+    je ins_vpavgb
+    cmp r0, K_VPAND
+    je ins_vpand
+    cmp r0, K_VPOR
+    je ins_vpor
+    cmp r0, K_VPXOR
+    je ins_vpxor
+    cmp r0, K_VFILL4
+    je ins_vfill4
+    cmp r0, K_VCOPY4
+    je ins_vcopy4
+    cmp r0, K_LOADW
+    je ins_loadw
+    cmp r0, K_PEEKW
+    je ins_peekw
+    cmp r0, K_POKEW
+    je ins_pokew
+    cmp r0, K_UDIV
+    je ins_udiv
+    cmp r0, K_UMOD
+    je ins_umod
+    cmp r0, K_JB
+    je ins_jb
+    cmp r0, K_JBE
+    je ins_jbe
+    cmp r0, K_JA
+    je ins_ja
+    cmp r0, K_JAE
+    je ins_jae
+    cmp r0, K_DIV
+    je ins_div
+    cmp r0, K_MOD
+    je ins_mod
+    cmp r0, K_NOT
+    je ins_not
+    cmp r0, K_NEG
+    je ins_neg
+    cmp r0, K_SAR
+    je ins_sar
+    cmp r0, K_SWAP
+    je ins_swap
+    cmp r0, K_JZ
+    je ins_je
+    cmp r0, K_JNZ
+    je ins_jne
+    cmp r0, K_PRINT
+    je ins_print
+    cmp r0, K_PRINTN
+    je ins_printn
+    cmp r0, K_PRINTX
+    je ins_printx
+    cmp r0, K_PRINTB
+    je ins_printb
+    cmp r0, K_PUTC
+    je ins_putc
+    cmp r0, K_PRINTS
+    je ins_prints
+    cmp r0, K_SYS
+    je ins_sys
+    cmp r0, K_JITCALL
+    je ins_jitcall
+    cmp r0, K_HALT
+    je ins_halt
+    cmp r0, K_NOP
+    je ins_nop
+    cmp r0, K_RAW
+    je ins_raw
+    cmp r0, K_BIN
+    je ins_bin
+
+disp_unknown:
+    set r0, STR_ERR_INST
+    set r1, MN_BUF
+    call fatal
+
+// --- Individual Instruction Encoders ---
+
+ins_nop:
+    set r0, 0x90
+    call emit_u8
+    ret
+
+ins_ret:
+    set r0, 0xC3
+    call emit_u8
+    ret
+
+ins_raw:
+    load r2, [V_REST_PTR]
+    load r3, [V_REST_LEN]
+    add r3, r2             // end
+iraw_skip:
+    cmp r2, r3
+    jge iraw_done
+    loadb r0, [r2]
+    cmp r0, ' '
+    je iraw_inc
+    cmp r0, '\t'
+    je iraw_inc
+    cmp r0, ','
+    je iraw_inc
+    // Start of token
+    mov r4, r2
+iraw_tok:
+    cmp r2, r3
+    jge iraw_emit
+    loadb r0, [r2]
+    cmp r0, ' '
+    je iraw_emit
+    cmp r0, '\t'
+    je iraw_emit
+    cmp r0, ','
+    je iraw_emit
+    inc r2
+    jmp iraw_tok
+iraw_emit:
+    mov r0, r4
+    mov r1, r2
+    sub r1, r4
+    call eval_expr
+    and r0, 0xFF
+    call emit_u8
+    jmp iraw_skip
+iraw_inc:
+    inc r2
+    jmp iraw_skip
+iraw_done:
+    ret
+
+ins_bin:
+    load r2, [V_REST_PTR]
+    load r3, [V_REST_LEN]
+    add r3, r2
+ibin_skip:
+    cmp r2, r3
+    jge ibin_done
+    loadb r0, [r2]
+    cmp r0, ' '
+    je ibin_inc
+    cmp r0, '\t'
+    je ibin_inc
+    cmp r0, ','
+    je ibin_inc
+    mov r4, r2
+ibin_tok:
+    cmp r2, r3
+    jge ibin_parse
+    loadb r0, [r2]
+    cmp r0, ' '
+    je ibin_parse
+    cmp r0, '\t'
+    je ibin_parse
+    cmp r0, ','
+    je ibin_parse
+    inc r2
+    jmp ibin_tok
+ibin_parse:
+    // Parse binary bits in [r4..r2), skipping optional `0b` and `_`, emitting bytes
+    mov r5, r4
+    mov r6, r2
+    sub r6, r4
+    cmp r6, 2
+    jl ibin_bits_start
+    loadb r0, [r5]
+    cmp r0, '0'
+    jne ibin_bits_start
+    loadb r0, [r5 + 1]
+    cmp r0, 'b'
+    je ibin_skip_0b
+    cmp r0, 'B'
+    jne ibin_bits_start
+ibin_skip_0b:
+    add r5, 2
+ibin_bits_start:
+    set r6, 0              // acc byte
+    set r7, 0              // bit count in current byte
+ibin_bit_loop:
+    cmp r5, r2
+    jge ibin_bit_flush
+    loadb r0, [r5]
+    inc r5
+    cmp r0, '_'
+    je ibin_bit_loop
+    cmp r0, '0'
+    jl ibin_err
+    cmp r0, '1'
+    jg ibin_err
+    sub r0, '0'
+    shl r6, 1
+    or r6, r0
+    inc r7
+    cmp r7, 8
+    jne ibin_bit_loop
+    mov r0, r6
+    call emit_u8
+    set r6, 0
+    set r7, 0
+    jmp ibin_bit_loop
+ibin_bit_flush:
+    cmp r7, 0
+    je ibin_skip
+    mov r0, r6
+    call emit_u8
+    jmp ibin_skip
+ibin_inc:
+    inc r2
+    jmp ibin_skip
+ibin_err:
+    set r0, STR_ERR_BIN
+    set r1, 0
+    call fatal
+ibin_done:
+    ret
+
+ins_set:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r1, r0
+    mov r0, r4
+    call emit_set_reg
+    ret
+
+ins_mov:
+    // Check if op0 is memory -> store
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call parse_mem_slice
+    cmp r0, 1
+    je ins_store_parsed
+    // Otherwise op0 is register
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    // Check if op1 is memory -> load
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_mem_slice
+    cmp r0, 1
+    je imov_load
+    // Check if op1 is register -> reg-reg mov
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl imov_imm
+    mov r2, r0
+    mov r1, r4
+    set r0, 0x89
+    call emit_alu_rr
+    ret
+imov_load:
+    set r0, 1
+    set r1, 0x8B
+    set r2, -1
+    mov r3, r4
+    call emit_mem_op
+    ret
+imov_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r1, r0
+    mov r0, r4
+    call emit_set_reg
+    ret
+
+ins_load:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_mem
+    set r0, 1
+    set r1, 0x8B
+    set r2, -1
+    mov r3, r4
+    call emit_mem_op
+    ret
+
+ins_store:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_mem
+ins_store_parsed:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl ist_imm
+    mov r3, r0
+    set r0, 1
+    set r1, 0x89
+    set r2, -1
+    call emit_mem_op
+    ret
+ist_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r4, r0
+    call fits_i32
+    cmp r0, 1
+    jne ist_imm64
+    set r0, 1
+    set r1, 0xC7
+    set r2, -1
+    set r3, 0
+    call emit_mem_op
+    mov r0, r4
+    call emit_i32
+    ret
+ist_imm64:
+    mov r0, r4
+    call emit_load_rax_imm
+    set r0, 1
+    set r1, 0x89
+    set r2, -1
+    set r3, 0
+    call emit_mem_op
+    ret
+
+ins_loadb:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_mem
+    set r0, 0              // movzx r32, byte [mem] zero-extends all 64 bits (no REX.W!)
+    set r1, 0x0F
+    set r2, 0xB6
+    mov r3, r4
+    call emit_mem_op
+    ret
+
+ins_storeb:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_mem
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl istb_imm
+    mov r3, r0
+    set r0, 0
+    set r1, 0x88
+    set r2, -1
+    call emit_mem_op
+    ret
+istb_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r4, r0
+    set r0, 0
+    set r1, 0xC6
+    set r2, -1
+    set r3, 0
+    call emit_mem_op
+    mov r0, r4
+    and r0, 0xFF
+    call emit_u8
+    ret
+
+ins_loadd:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_mem
+    set r0, 0
+    set r1, 0x8B
+    set r2, -1
+    mov r3, r4
+    call emit_mem_op
+    ret
+
+ins_stored:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_mem
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl istd_imm
+    mov r3, r0
+    set r0, 0
+    set r1, 0x89
+    set r2, -1
+    call emit_mem_op
+    ret
+istd_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r4, r0
+    set r0, 0
+    set r1, 0xC7
+    set r2, -1
+    set r3, 0
+    call emit_mem_op
+    mov r0, r4
+    call emit_i32
+    ret
+
+ins_storew:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_mem
+    set r0, 0x66
+    call emit_u8
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl istw_imm
+    mov r3, r0
+    set r0, 0
+    set r1, 0x89
+    set r2, -1
+    call emit_mem_op
+    ret
+istw_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r4, r0
+    set r0, 0
+    set r1, 0xC7
+    set r2, -1
+    set r3, 0
+    call emit_mem_op
+    mov r0, r4
+    and r0, 0xFF
+    call emit_u8
+    mov r0, r4
+    shr r0, 8
+    and r0, 0xFF
+    call emit_u8
+    ret
+
+ins_ptr:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_mem
+    set r0, 1
+    set r1, 0x8D
+    set r2, -1
+    mov r3, r4
+    call emit_mem_op
+    ret
+
+ins_peekb:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r3, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r4, r0
+    set r0, 0              // movzx r32, byte [ptr] zero-extends all 64 bits (no REX.W!)
+    set r1, 0x0F
+    set r2, 0xB6
+    call emit_raw_ptr_op
+    ret
+
+ins_pokeb:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r3, r0
+    set r0, 0
+    set r1, 0x88
+    set r2, -1
+    call emit_raw_ptr_op
+    ret
+
+// 32-bit & 64-bit raw hardware pointer ops (for GDI DIBSection / VirtualAlloc framebuffers!)
+ins_peekd:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r3, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r4, r0
+    set r0, 0
+    set r1, 0x8B
+    set r2, -1
+    call emit_raw_ptr_op
+    ret
+
+ins_poked:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r3, r0
+    set r0, 0
+    set r1, 0x89
+    set r2, -1
+    call emit_raw_ptr_op
+    ret
+
+ins_peekq:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r3, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r4, r0
+    set r0, 1
+    set r1, 0x8B
+    set r2, -1
+    call emit_raw_ptr_op
+    ret
+
+ins_pokeq:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r3, r0
+    set r0, 1
+    set r1, 0x89
+    set r2, -1
+    call emit_raw_ptr_op
+    ret
+
+// Hardware ERMS bulk memory fill: fillb/filld/fillq dst_ram, val, count
+ins_fillb:
+    set r6, 0              // 0 = stosb
+    jmp ins_fill_common
+ins_filld:
+    set r6, 1              // 1 = stosd (32-bit RGBA pixel fill!)
+    jmp ins_fill_common
+ins_fillq:
+    set r6, 2              // 2 = stosq (64-bit qword fill!)
+ins_fill_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    set r2, 8              // r8 = dst RAM offset
+    call emit_load_op_into_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    set r2, 0              // rax = fill value
+    call emit_load_op_into_hw
+    load r0, [V_OP2_PTR]
+    load r1, [V_OP2_LEN]
+    set r2, 1              // rcx = count
+    call emit_load_op_into_hw
+    // push rdi; lea rdi, [r15 + r8]
+    set r0, 0x57
+    call emit_u8
+    set r0, 0x4B
+    call emit_u8
+    set r0, 0x8D
+    call emit_u8
+    set r0, 0x3C
+    call emit_u8
+    set r0, 0x07
+    call emit_u8
+    // rep stosb/stosd/stosq
+    set r0, 0xF3
+    call emit_u8
+    cmp r6, 0
+    je ifc_b
+    cmp r6, 1
+    je ifc_d
+    set r0, 0x48
+    call emit_u8
+ifc_d:
+    set r0, 0xAB
+    call emit_u8
+    jmp ifc_end
+ifc_b:
+    set r0, 0xAA
+    call emit_u8
+ifc_end:
+    set r0, 0x5F           // pop rdi
+    call emit_u8
+    ret
+
+// Hardware ERMS RAM-to-RAM copy: blit dst_ram, src_ram, byte_len
+ins_blit:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    set r2, 8              // r8 = dst RAM offset
+    call emit_load_op_into_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    set r2, 9              // r9 = src RAM offset
+    call emit_load_op_into_hw
+    load r0, [V_OP2_PTR]
+    load r1, [V_OP2_LEN]
+    set r2, 1              // rcx = byte_len
+    call emit_load_op_into_hw
+    // push rsi; push rdi
+    set r0, 0x56
+    call emit_u8
+    set r0, 0x57
+    call emit_u8
+    // lea rdi, [r15 + r8]  (4B 8D 3C 07)
+    set r0, 0x4B
+    call emit_u8
+    set r0, 0x8D
+    call emit_u8
+    set r0, 0x3C
+    call emit_u8
+    set r0, 0x07
+    call emit_u8
+    // lea rsi, [r15 + r9]  (4B 8D 34 0F)
+    set r0, 0x4B
+    call emit_u8
+    set r0, 0x8D
+    call emit_u8
+    set r0, 0x34
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    // rep movsb (F3 A4); pop rdi; pop rsi
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0xA4
+    call emit_u8
+    set r0, 0x5F
+    call emit_u8
+    set r0, 0x5E
+    call emit_u8
+    ret
+
+// Branchless conditional moves: cmove / cmovne / cmovl / cmovg rD, rS
+ins_cmove:
+    set r6, 0x44
+    jmp ins_cmov_common
+ins_cmovne:
+    set r6, 0x45
+    jmp ins_cmov_common
+ins_cmovl:
+    set r6, 0x4C
+    jmp ins_cmov_common
+ins_cmovg:
+    set r6, 0x4F
+ins_cmov_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0             // dst_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r5, r0             // src_hw
+    set r0, 1
+    mov r1, r4
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    mov r3, r5
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    set r0, 0x0F
+    call emit_u8
+    mov r0, r6
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r5
+    call emit_modrm
+    ret
+
+// Hardware CPU cycle timestamp: rdtsc rD
+ins_rdtsc:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    // rdtsc (0F 31); shl rdx, 32 (48 C1 E2 20); or rax, rdx (48 09 D0)
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x31
+    call emit_u8
+    set r0, 0x48
+    call emit_u8
+    set r0, 0xC1
+    call emit_u8
+    set r0, 0xE2
+    call emit_u8
+    set r0, 0x20
+    call emit_u8
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x09
+    call emit_u8
+    set r0, 0xD0
+    call emit_u8
+    set r0, 0x89
+    mov r1, r4
+    set r2, 0
+    call emit_alu_rr
+    ret
+
+// RIP-relative label address: fnptr rD, label
+ins_fnptr:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    cmp r1, 55
+    jle ifp_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+ifp_len_ok:
+    set r2, TMP_NAME
+    call copy_slice_z
+    // lea rD, [rip + rel32]
+    set r0, 1
+    mov r1, r4
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    set r3, 0
+    call emit_rex
+    set r0, 0x8D
+    call emit_u8
+    set r0, 0
+    mov r1, r4
+    set r2, 5
+    call emit_modrm
+    load r0, [V_PASS]
+    cmp r0, 1
+    jne ifp_p0
+    set r0, TMP_NAME
+    call lookup_label
+    cmp r1, 1
+    je ifp_found
+    set r0, STR_ERR_LBL
+    set r1, TMP_NAME
+    call fatal
+ifp_found:
+    load r1, [V_CODE_LEN]
+    add r1, 4
+    sub r0, r1
+    call emit_i32
+    ret
+ifp_p0:
+    set r0, 0
+    call emit_i32
+    ret
+
+// Indirect Win64 DLL call: callwin rFnPtr
+ins_callwin:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r2, r0
+    set r0, 0x89
+    set r1, 0
+    call emit_alu_rr
+    set r0, LBL_RT_CALLWIN
+    call emit_call_label
+    ret
+
+// Extended 14-arg Win64 DLL/COM call: callwinx rFnPtr, rArgBuf
+ins_callwinx:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    set r2, 0              // rax = fn_ptr
+    call emit_load_op_into_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    set r2, 1              // rcx = arg_buf RAM offset
+    call emit_load_op_into_hw
+    set r0, LBL_RT_CALLWINX
+    call emit_call_label
+    ret
+
+// Win64 Callback Trampoline generator: cbwrap rDstPtr, handler_label
+ins_cbwrap:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    cmp r1, 55
+    jle icbw_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+icbw_len_ok:
+    set r2, TMP_NAME
+    call copy_slice_z
+    // lea rcx, [rip + rel32]  (48 8D 0D <rel32>)
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x8D
+    call emit_u8
+    set r0, 0x0D
+    call emit_u8
+    load r0, [V_PASS]
+    cmp r0, 1
+    jne icbw_p0
+    set r0, TMP_NAME
+    call lookup_label
+    cmp r1, 1
+    je icbw_found
+    set r0, STR_ERR_LBL
+    set r1, TMP_NAME
+    call fatal
+icbw_found:
+    load r1, [V_CODE_LEN]
+    add r1, 4
+    sub r0, r1
+    call emit_i32
+    jmp icbw_call
+icbw_p0:
+    set r0, 0
+    call emit_i32
+icbw_call:
+    set r0, LBL_RT_CBWRAP
+    call emit_call_label
+    // mov rDst, rax
+    set r0, 0x89
+    mov r1, r4
+    set r2, 0
+    call emit_alu_rr
+    ret
+
+// 16-bit memory & raw pointer ops: loadw, peekw, pokew
+ins_loadw:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_mem
+    set r0, 0              // movzx r32, word [mem] zero-extends all 64 bits (no REX.W!)
+    set r1, 0x0F
+    set r2, 0xB7
+    mov r3, r4
+    call emit_mem_op
+    ret
+
+ins_peekw:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r3, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r4, r0
+    set r0, 0              // movzx r32, word [ptr] zero-extends all 64 bits (no REX.W!)
+    set r1, 0x0F
+    set r2, 0xB7
+    call emit_raw_ptr_op
+    ret
+
+ins_pokew:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r3, r0
+    set r0, 0x66
+    call emit_u8
+    set r0, 0
+    set r1, 0x89
+    set r2, -1
+    call emit_raw_ptr_op
+    ret
+
+// --- 128-bit SSE2 Vector Instructions (v0..v7 -> xmm0..xmm7) ---
+ins_vload:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_vreg
+    mov r3, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r4, r0
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0
+    set r1, 0x0F
+    set r2, 0x6F
+    call emit_raw_ptr_op
+    ret
+
+ins_vstore:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_vreg
+    mov r3, r0
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0
+    set r1, 0x0F
+    set r2, 0x7F
+    call emit_raw_ptr_op
+    ret
+
+ins_vmovd:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_vreg
+    mov r4, r0             // vD
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r5, r0             // rS
+    set r0, 0x66
+    call emit_u8
+    cmp r5, 8
+    jl ivmd_no_rex
+    set r0, 0x41
+    call emit_u8
+ivmd_no_rex:
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x6E
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r5
+    call emit_modrm
+    ret
+
+ins_vsplatd:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_vreg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_vreg
+    mov r5, r0
+    set r0, 0x66
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x70
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r5
+    call emit_modrm
+    set r0, 0x00
+    call emit_u8
+    ret
+
+ins_vmov:
+    set r6, 0x6F
+    jmp ins_v_rr_common
+ins_vpaddusb:
+    set r6, 0xDC
+    jmp ins_v_rr_common
+ins_vpsubusb:
+    set r6, 0xD8
+    jmp ins_v_rr_common
+ins_vpavgb:
+    set r6, 0xE0
+    jmp ins_v_rr_common
+ins_vpand:
+    set r6, 0xDB
+    jmp ins_v_rr_common
+ins_vpor:
+    set r6, 0xEB
+    jmp ins_v_rr_common
+ins_vpxor:
+    set r6, 0xEF
+ins_v_rr_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_vreg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_vreg
+    mov r5, r0
+    set r0, 0x66
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    mov r0, r6
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r5
+    call emit_modrm
+    ret
+
+// vfill4 rPtr, vColor, rVecCount (64-byte full-cache-line unrolled SSE2 bulk fill + 16B tail!)
+ins_vfill4:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    set r2, 0              // rax = raw dst ptr
+    call emit_load_op_into_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_vreg
+    mov r4, r0             // vColor (0..7)
+    load r0, [V_OP2_PTR]
+    load r1, [V_OP2_LEN]
+    set r2, 1              // rcx = 16-byte vector count
+    call emit_load_op_into_hw
+
+    // cmp rcx, 4 (48 83 F9 04); jb +33 (72 21) -> skip to 16B tail loop
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x83
+    call emit_u8
+    set r0, 0xF9
+    call emit_u8
+    set r0, 0x04
+    call emit_u8
+    set r0, 0x72
+    call emit_u8
+    set r0, 0x21
+    call emit_u8
+
+    // loop64 (33 bytes total):
+    // movdqu [rax], xmmN (4B)
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x7F
+    call emit_u8
+    set r0, 0
+    mov r1, r4
+    set r2, 0
+    call emit_modrm
+    // movdqu [rax + 16], xmmN (5B)
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x7F
+    call emit_u8
+    set r0, 1
+    mov r1, r4
+    set r2, 0
+    call emit_modrm
+    set r0, 0x10
+    call emit_u8
+    // movdqu [rax + 32], xmmN (5B)
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x7F
+    call emit_u8
+    set r0, 1
+    mov r1, r4
+    set r2, 0
+    call emit_modrm
+    set r0, 0x20
+    call emit_u8
+    // movdqu [rax + 48], xmmN (5B)
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x7F
+    call emit_u8
+    set r0, 1
+    mov r1, r4
+    set r2, 0
+    call emit_modrm
+    set r0, 0x30
+    call emit_u8
+    // add rax, 64 (4B)
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x83
+    call emit_u8
+    set r0, 0xC0
+    call emit_u8
+    set r0, 0x40
+    call emit_u8
+    // sub rcx, 4 (4B)
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x83
+    call emit_u8
+    set r0, 0xE9
+    call emit_u8
+    set r0, 0x04
+    call emit_u8
+    // cmp rcx, 4 (4B)
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x83
+    call emit_u8
+    set r0, 0xF9
+    call emit_u8
+    set r0, 0x04
+    call emit_u8
+    // jae -33 (2B)
+    set r0, 0x73
+    call emit_u8
+    set r0, 0xDF
+    call emit_u8
+
+    // tail: test rcx, rcx; jz +13
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x85
+    call emit_u8
+    set r0, 0xC9
+    call emit_u8
+    set r0, 0x74
+    call emit_u8
+    set r0, 0x0D
+    call emit_u8
+    // movdqu [rax], xmmN (F3 0F 7F ModRM(0, vColor, 0))
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0x7F
+    call emit_u8
+    set r0, 0
+    mov r1, r4
+    set r2, 0
+    call emit_modrm
+    // add rax, 16; dec rcx; jnz -13
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x83
+    call emit_u8
+    set r0, 0xC0
+    call emit_u8
+    set r0, 0x10
+    call emit_u8
+    set r0, 0x48
+    call emit_u8
+    set r0, 0xFF
+    call emit_u8
+    set r0, 0xC9
+    call emit_u8
+    set r0, 0x75
+    call emit_u8
+    set r0, 0xF3
+    call emit_u8
+    ret
+
+// vcopy4 rDstPtr, rSrcPtr, rBytes (ERMS rep movsb between any two raw hardware pointers!)
+ins_vcopy4:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    set r2, 8              // r8 = dst raw ptr
+    call emit_load_op_into_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    set r2, 9              // r9 = src raw ptr
+    call emit_load_op_into_hw
+    load r0, [V_OP2_PTR]
+    load r1, [V_OP2_LEN]
+    set r2, 1              // rcx = byte_len
+    call emit_load_op_into_hw
+    // push rsi; push rdi; mov rdi, r8; mov rsi, r9; rep movsb; pop rdi; pop rsi
+    set r0, 0x56
+    call emit_u8
+    set r0, 0x57
+    call emit_u8
+    set r0, 0x4C
+    call emit_u8
+    set r0, 0x89
+    call emit_u8
+    set r0, 0xC7
+    call emit_u8
+    set r0, 0x4C
+    call emit_u8
+    set r0, 0x89
+    call emit_u8
+    set r0, 0xCE
+    call emit_u8
+    set r0, 0xF3
+    call emit_u8
+    set r0, 0xA4
+    call emit_u8
+    set r0, 0x5F
+    call emit_u8
+    set r0, 0x5E
+    call emit_u8
+    ret
+
+ins_push:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl ipush_imm
+    mov r4, r0
+    cmp r4, 8
+    jl ipush_no_rex
+    set r0, 0x41
+    call emit_u8
+ipush_no_rex:
+    mov r0, r4
+    and r0, 7
+    add r0, 0x50
+    call emit_u8
+    ret
+ipush_imm:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call eval_expr
+    mov r4, r0
+    cmp r4, -128
+    jl ipush_chk32
+    cmp r4, 127
+    jg ipush_chk32
+    set r0, 0x6A
+    call emit_u8
+    mov r0, r4
+    and r0, 0xFF
+    call emit_u8
+    ret
+ipush_chk32:
+    mov r0, r4
+    call fits_i32
+    cmp r0, 1
+    jne ipush_imm64
+    set r0, 0x68
+    call emit_u8
+    mov r0, r4
+    call emit_i32
+    ret
+ipush_imm64:
+    mov r0, r4
+    call emit_load_rax_imm
+    set r0, 0x50
+    call emit_u8
+    ret
+
+ins_pop:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    cmp r4, 8
+    jl ipop_no_rex
+    set r0, 0x41
+    call emit_u8
+ipop_no_rex:
+    mov r0, r4
+    and r0, 7
+    add r0, 0x58
+    call emit_u8
+    ret
+
+ins_swap:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r1, r0
+    load r0, [V_OP1_PTR]
+    load r2, [V_OP1_LEN]
+    push r1
+    mov r1, r2
+    call require_reg
+    mov r2, r0
+    pop r1
+    set r0, 0x87
+    call emit_alu_rr
+    ret
+
+// Generic ALU helper: ins_alu_common(r4 = reg_op, r5 = imm_ext)
+ins_add:
+    set r4, 0x01
+    set r5, 0
+    jmp ins_alu_common
+ins_sub:
+    set r4, 0x29
+    set r5, 5
+    jmp ins_alu_common
+ins_and:
+    set r4, 0x21
+    set r5, 4
+    jmp ins_alu_common
+ins_or:
+    set r4, 0x09
+    set r5, 1
+    jmp ins_alu_common
+ins_xor:
+    set r4, 0x31
+    set r5, 6
+    jmp ins_alu_common
+ins_cmp:
+    set r4, 0x39
+    set r5, 7
+
+ins_alu_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r6, r0             // dst_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl iac_imm
+    mov r2, r0
+    mov r0, r4
+    mov r1, r6
+    call emit_alu_rr
+    ret
+iac_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r3, r0
+    mov r0, r4
+    mov r1, r5
+    mov r2, r6
+    call emit_alu_ri
+    ret
+
+ins_mul:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0             // dst_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl imul_imm
+    mov r5, r0             // src_hw
+    set r0, 1
+    mov r1, r4
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    mov r3, r5
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0xAF
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r5
+    call emit_modrm
+    ret
+imul_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    mov r5, r0
+    cmp r5, -128
+    jl imul_chk32
+    cmp r5, 127
+    jg imul_chk32
+    set r0, 1
+    mov r1, r4
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    mov r3, r1
+    call emit_rex
+    set r0, 0x6B
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r4
+    call emit_modrm
+    mov r0, r5
+    and r0, 0xFF
+    call emit_u8
+    ret
+imul_chk32:
+    mov r0, r5
+    call fits_i32
+    cmp r0, 1
+    jne imul_imm64
+    set r0, 1
+    mov r1, r4
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    mov r3, r1
+    call emit_rex
+    set r0, 0x69
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    mov r2, r4
+    call emit_modrm
+    mov r0, r5
+    call emit_i32
+    ret
+imul_imm64:
+    mov r0, r5
+    call emit_load_rax_imm
+    set r0, 1
+    mov r1, r4
+    shr r1, 3
+    and r1, 1
+    set r2, 0
+    set r3, 0
+    call emit_rex
+    set r0, 0x0F
+    call emit_u8
+    set r0, 0xAF
+    call emit_u8
+    set r0, 3
+    mov r1, r4
+    set r2, 0
+    call emit_modrm
+    ret
+
+ins_div:
+    set r7, 0              // result from rax (0)
+    set r6, 1              // signed (1)
+    jmp ins_divmod_common
+ins_mod:
+    set r7, 2              // result from rdx (2)
+    set r6, 1              // signed (1)
+    jmp ins_divmod_common
+ins_udiv:
+    set r7, 0              // result from rax (0)
+    set r6, 0              // unsigned (0)
+    jmp ins_divmod_common
+ins_umod:
+    set r7, 2              // result from rdx (2)
+    set r6, 0              // unsigned (0)
+ins_divmod_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0             // dst_hw
+    // mov rax, dst
+    set r0, 0x89
+    set r1, 0
+    mov r2, r4
+    call emit_alu_rr
+    cmp r6, 1
+    jne idiv_zero_rdx
+    // cqo (48 99)
+    set r0, 0x48
+    call emit_u8
+    set r0, 0x99
+    call emit_u8
+    jmp idiv_divisor
+idiv_zero_rdx:
+    // xor edx, edx (31 D2)
+    set r0, 0x31
+    call emit_u8
+    set r0, 0xD2
+    call emit_u8
+idiv_divisor:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl idiv_imm
+    mov r5, r0
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r5
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    set r0, 0xF7
+    call emit_u8
+    set r0, 3
+    set r1, 6
+    add r1, r6             // /6 = div, /7 = idiv
+    mov r2, r5
+    call emit_modrm
+    jmp idiv_store
+idiv_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    call emit_load_rcx_imm
+    set r0, 0x48
+    call emit_u8
+    set r0, 0xF7
+    call emit_u8
+    set r0, 0xF1           // /6 rcx = 0xF1, /7 rcx = 0xF9
+    cmp r6, 0
+    je idiv_imm_u
+    set r0, 0xF9
+idiv_imm_u:
+    call emit_u8
+idiv_store:
+    set r0, 0x89
+    mov r1, r4
+    mov r2, r7
+    call emit_alu_rr
+    ret
+
+ins_inc:
+    set r4, 0xFF
+    set r5, 0
+    jmp ins_unary_common
+ins_dec:
+    set r4, 0xFF
+    set r5, 1
+    jmp ins_unary_common
+ins_not:
+    set r4, 0xF7
+    set r5, 2
+    jmp ins_unary_common
+ins_neg:
+    set r4, 0xF7
+    set r5, 3
+ins_unary_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r6, r0
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r6
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    mov r0, r4
+    call emit_u8
+    set r0, 3
+    mov r1, r5
+    mov r2, r6
+    call emit_modrm
+    ret
+
+ins_shl:
+    set r5, 4
+    jmp ins_shift_common
+ins_shr:
+    set r5, 5
+    jmp ins_shift_common
+ins_sar:
+    set r5, 7
+ins_shift_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0             // dst_hw
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl ishf_imm
+    // mov rcx, src
+    mov r2, r0
+    set r0, 0x89
+    set r1, 1
+    call emit_alu_rr
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r4
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    set r0, 0xD3
+    call emit_u8
+    set r0, 3
+    mov r1, r5
+    mov r2, r4
+    call emit_modrm
+    ret
+ishf_imm:
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call eval_expr
+    and r0, 0x3F
+    mov r6, r0
+    set r0, 1
+    set r1, 0
+    set r2, 0
+    mov r3, r4
+    shr r3, 3
+    and r3, 1
+    call emit_rex
+    cmp r6, 1
+    jne ishf_imm_n
+    set r0, 0xD1
+    call emit_u8
+    set r0, 3
+    mov r1, r5
+    mov r2, r4
+    call emit_modrm
+    ret
+ishf_imm_n:
+    set r0, 0xC1
+    call emit_u8
+    set r0, 3
+    mov r1, r5
+    mov r2, r4
+    call emit_modrm
+    mov r0, r6
+    call emit_u8
+    ret
+
+// Jumps & Call
+ins_jmp:
+    set r4, 0
+    jmp ins_branch_common
+ins_je:
+    set r4, 0x84
+    jmp ins_branch_common
+ins_jne:
+    set r4, 0x85
+    jmp ins_branch_common
+ins_jl:
+    set r4, 0x8C
+    jmp ins_branch_common
+ins_jle:
+    set r4, 0x8E
+    jmp ins_branch_common
+ins_jg:
+    set r4, 0x8F
+    jmp ins_branch_common
+ins_jge:
+    set r4, 0x8D
+    jmp ins_branch_common
+ins_jb:
+    set r4, 0x82
+    jmp ins_branch_common
+ins_jbe:
+    set r4, 0x86
+    jmp ins_branch_common
+ins_ja:
+    set r4, 0x87
+    jmp ins_branch_common
+ins_jae:
+    set r4, 0x83
+ins_branch_common:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    cmp r1, 55
+    jle ibc_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+ibc_len_ok:
+    set r2, TMP_NAME
+    call copy_slice_z
+    mov r0, r4
+    set r1, TMP_NAME
+    call emit_jmp_label
+    ret
+
+ins_call:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    cmp r1, 55
+    jle icall_len_ok
+    set r0, STR_ERR_IDENT
+    set r1, 0
+    call fatal
+icall_len_ok:
+    set r2, TMP_NAME
+    call copy_slice_z
+    set r0, TMP_NAME
+    call emit_call_label
+    ret
+
+// I/O instructions
+load_op0_into_rcx:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl lo0_imm
+    mov r2, r0
+    set r0, 0x89
+    set r1, 1
+    call emit_alu_rr
+    ret
+lo0_imm:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call eval_expr
+    call emit_load_rcx_imm
+    ret
+
+ins_print:
+    call load_op0_into_rcx
+    set r0, 0xBA
+    call emit_u8
+    set r0, 1
+    call emit_i32
+    set r0, LBL_RT_PRINTI
+    call emit_call_label
+    ret
+
+ins_printn:
+    call load_op0_into_rcx
+    set r0, 0x31
+    call emit_u8
+    set r0, 0xD2
+    call emit_u8
+    set r0, LBL_RT_PRINTI
+    call emit_call_label
+    ret
+
+ins_printx:
+    call load_op0_into_rcx
+    set r0, LBL_RT_PRINTX
+    call emit_call_label
+    ret
+
+ins_printb:
+    call load_op0_into_rcx
+    set r0, LBL_RT_PRINTB
+    call emit_call_label
+    ret
+
+ins_putc:
+    call load_op0_into_rcx
+    set r0, LBL_RT_PUTC
+    call emit_call_label
+    ret
+
+ins_prints:
+    call load_op0_into_rcx
+    set r0, LBL_RT_PRINTS
+    call emit_call_label
+    ret
+
+ins_sys:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call eval_expr
+    mul r0, 8
+    mov r4, r0
+    set r0, 0xB8
+    call emit_u8
+    mov r0, r4
+    call emit_i32
+    set r0, LBL_RT_SYS
+    call emit_call_label
+    ret
+
+ins_jitcall:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call require_reg
+    mov r4, r0
+    load r0, [V_OP1_PTR]
+    load r1, [V_OP1_LEN]
+    call require_reg
+    mov r5, r0
+    // mov rax, r4
+    set r0, 0x89
+    set r1, 0
+    mov r2, r4
+    call emit_alu_rr
+    // mov rcx, r5
+    set r0, 0x89
+    set r1, 1
+    mov r2, r5
+    call emit_alu_rr
+    set r0, LBL_RT_JITCALL
+    call emit_call_label
+    ret
+
+ins_halt:
+    load r0, [V_OP_CNT]
+    cmp r0, 0
+    jne ih_with_arg
+    // mov rax, r0 (rbx=3)
+    set r0, 0x89
+    set r1, 0
+    set r2, 3
+    call emit_alu_rr
+    jmp ih_jmp
+ih_with_arg:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call parse_reg_slice
+    cmp r0, 0
+    jl ih_imm
+    mov r2, r0
+    set r0, 0x89
+    set r1, 0
+    call emit_alu_rr
+    jmp ih_jmp
+ih_imm:
+    load r0, [V_OP0_PTR]
+    load r1, [V_OP0_LEN]
+    call eval_expr
+    call emit_load_rax_imm
+ih_jmp:
+    set r0, 0
+    set r1, LBL_EPILOGUE
+    call emit_jmp_label
+    ret
+
+// ============================================================================
+// BINARY INSPECTOR OUTPUT (`stone inspect`)
+// ============================================================================
+inspect_print_line:
+    push r0
+    push r1
+    push r2
+    push r3
+
+    // [0xXXXX]  <source line>
+    putc '['
+    load r0, [V_LINE_CODE_START]
+    load r1, [V_USER_CODE_START]
+    sub r0, r1
+    call print_hex_u16
+    putc ']'
+    putc ' '
+    putc ' '
+    set r0, LINE_BUF
+    load r1, [V_LINE_LEN]
+    call print_slice
+    putc '\n'
+
+    // HEX line
+    prints STR_INSP_HEX
+    load r2, [V_LINE_CODE_START]
+    load r3, [V_CODE_LEN]
+ipl_hex:
+    cmp r2, r3
+    jge ipl_hex_done
+    mov r0, CODE_BUF
+    add r0, r2
+    loadb r0, [r0]
+    call print_hex_byte
+    inc r2
+    cmp r2, r3
+    jge ipl_hex_done
+    putc ' '
+    jmp ipl_hex
+ipl_hex_done:
+    putc '\n'
+
+    // BIN line
+    prints STR_INSP_BIN
+    load r2, [V_LINE_CODE_START]
+    load r3, [V_CODE_LEN]
+ipl_bin:
+    cmp r2, r3
+    jge ipl_bin_done
+    mov r0, CODE_BUF
+    add r0, r2
+    loadb r0, [r0]
+    call print_bin_byte
+    inc r2
+    cmp r2, r3
+    jge ipl_bin_done
+    putc ' '
+    jmp ipl_bin
+ipl_bin_done:
+    putc '\n'
+
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// ============================================================================
+// STANDALONE WINDOWS PE32+ (.EXE) GENERATOR (Pure Stone!)
+// ============================================================================
+
+// align_up(r0 = val, r1 = align) -> r0
+align_up:
+    push r1
+    push r2
+    mov r2, r1
+    dec r2
+    add r0, r2
+    not r2
+    and r0, r2
+    pop r2
+    pop r1
+    ret
+
+// pe_copy_str(r0 = src_zstr, r1 = pe_offset)
+pe_copy_str:
+    push r0
+    push r1
+    push r2
+    add r1, PE_BUF
+pcs_loop:
+    loadb r2, [r0]
+    storeb [r1], r2
+    cmp r2, 0
+    je pcs_done
+    inc r0
+    inc r1
+    jmp pcs_loop
+pcs_done:
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// pe_write_sec(r0=idx, r1=name_z, r2=vsize, r3=vaddr, r4=rsize, r5=rptr, r6=chars)
+pe_write_sec:
+    push r0
+    push r7
+    mul r0, 40
+    add r0, 0x148
+    mov r7, r0             // pe offset
+    push r0
+    push r1
+    mov r0, r1
+    mov r1, r7
+    call pe_copy_str
+    pop r1
+    pop r0
+    add r7, PE_BUF
+    stored [r7 + 8], r2
+    stored [r7 + 12], r3
+    stored [r7 + 16], r4
+    stored [r7 + 20], r5
+    stored [r7 + 36], r6
+    pop r7
+    pop r0
+    ret
+
+// pe_add_import(r0=slot_idx, r1=fn_name_z, r2=hn_off) -> r2 = next_hn_off (2-byte aligned)
+pe_add_import:
+    push r0
+    push r1
+    push r3
+    push r4
+    push r5
+    load r3, [V_PE_IDATA_RVA]
+    add r3, r2             // RVA of Hint/Name entry
+    load r4, [V_PE_IDATA_RAW]
+    add r4, PE_BUF
+
+    // Write ILT (0x30) & IAT (0xA0) 64-bit RVA
+    mov r5, r0
+    mul r5, 8
+    add r5, r4
+    store [r5 + 0x30], r3
+    store [r5 + 0xA0], r3
+
+    // Write Hint (u16 = 0) + ASCII name + NUL at idata_raw + hn_off
+    mov r5, r4
+    add r5, r2
+    storew [r5], 0
+    add r5, 2
+    add r2, 2
+pai_cp:
+    loadb r3, [r1]
+    storeb [r5], r3
+    inc r5
+    inc r2
+    inc r1
+    cmp r3, 0
+    jne pai_cp
+
+    // 2-byte align hn_off
+    mov r3, r2
+    and r3, 1
+    add r2, r3
+
+    pop r5
+    pop r4
+    pop r3
+    pop r1
+    pop r0
+    ret
+
+build_pe64:
+    // Calculate section layout
+    load r0, [V_CODE_LEN]
+    add r0, 32
+    store [V_PE_TEXT_VSIZE], r0
+    set r1, 0x200
+    call align_up
+    store [V_PE_TEXT_FSIZE], r0
+
+    set r0, 0x1000
+    store [V_PE_TEXT_RVA], r0
+    load r1, [V_PE_TEXT_VSIZE]
+    add r0, r1
+    set r1, 0x1000
+    call align_up
+    store [V_PE_IDATA_RVA], r0
+
+    mov r1, r0
+    add r1, 0xA0
+    store [V_PE_IAT_RVA], r1
+
+    add r0, 0x200
+    set r1, 0x1000
+    call align_up
+    store [V_PE_BSS_RVA], r0
+
+    // fileSize = 0x200 + textFileSize + 0x200
+    load r0, [V_PE_TEXT_FSIZE]
+    add r0, 0x400
+    cmp r0, 0x100000
+    jle bpe_size_ok
+    set r0, STR_ERR_PEFULL
+    set r1, 0
+    call fatal
+bpe_size_ok:
+    store [V_PE_LEN], r0
+
+    // Zero entire PE_BUF[0..fileSize] 8 bytes at a time (8x faster!)
+    set r1, PE_BUF
+    mov r2, r0
+bpe_zero:
+    cmp r2, 0
+    jle bpe_zero_done
+    store [r1], 0
+    add r1, 8
+    sub r2, 8
+    jmp bpe_zero
+bpe_zero_done:
+
+    // --- DOS Header ---
+    set r7, PE_BUF
+    storew [r7 + 0x00], 0x5A4D   // 'MZ'
+    stored [r7 + 0x3C], 0x40     // e_lfanew = 0x40
+
+    // --- PE Signature ---
+    storeb [r7 + 0x40], 'P'
+    storeb [r7 + 0x41], 'E'
+
+    // --- COFF Header (0x44) ---
+    storew [r7 + 0x44], 0x8664   // AMD64
+    storew [r7 + 0x46], 3        // 3 sections
+    storew [r7 + 0x54], 240      // SizeOfOptionalHeader
+    storew [r7 + 0x56], 0x0022   // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // --- Optional Header PE32+ (opt = 0x58) ---
+    add r7, 0x58
+    storew [r7 + 0], 0x020B      // PE32+
+    storeb [r7 + 2], 1           // MajorLinkerVersion
+    load r0, [V_PE_TEXT_FSIZE]
+    stored [r7 + 4], r0          // SizeOfCode
+    stored [r7 + 8], 0x200       // SizeOfInitializedData
+    stored [r7 + 12], STONE_RAM_TOTAL // SizeOfUninitializedData
+    stored [r7 + 16], 0x1000     // AddressOfEntryPoint
+    stored [r7 + 20], 0x1000     // BaseOfCode
+    set r0, 0x140000000
+    store  [r7 + 24], r0         // ImageBase = 0x0000000140000000
+    stored [r7 + 32], 0x1000     // SectionAlignment
+    stored [r7 + 36], 0x200      // FileAlignment
+    storew [r7 + 40], 6          // MajorOSVersion
+    storew [r7 + 48], 6          // MajorSubsystemVersion
+
+    // SizeOfImage = align_up(bssRva + STONE_RAM_TOTAL, 0x1000)
+    load r0, [V_PE_BSS_RVA]
+    add r0, STONE_RAM_TOTAL
+    set r1, 0x1000
+    call align_up
+    stored [r7 + 56], r0         // SizeOfImage
+    stored [r7 + 60], 0x200      // SizeOfHeaders
+    load r0, [V_SUBSYSTEM]
+    storew [r7 + 68], r0         // Subsystem (3=CUI, 2=GUI)
+    storew [r7 + 70], 0x0100     // DllCharacteristics = NX_COMPAT
+    set r0, 0x100000
+    store  [r7 + 72], r0         // SizeOfStackReserve
+    set r0, 0x10000
+    store  [r7 + 80], r0         // SizeOfStackCommit
+    set r0, 0x100000
+    store  [r7 + 88], r0         // SizeOfHeapReserve
+    set r0, 0x1000
+    store  [r7 + 96], r0         // SizeOfHeapCommit
+    stored [r7 + 108], 16        // NumberOfRvaAndSizes
+
+    // DataDirectory[1] = Import Table
+    load r0, [V_PE_IDATA_RVA]
+    stored [r7 + 120], r0
+    stored [r7 + 124], 40
+    // DataDirectory[12] = IAT (13 functions + 1 null = 14 * 8 = 112 bytes)
+    load r0, [V_PE_IAT_RVA]
+    stored [r7 + 208], r0
+    stored [r7 + 212], 112
+
+    // --- Section Headers ---
+    load r0, [V_PE_TEXT_FSIZE]
+    add r0, 0x200
+    store [V_PE_IDATA_RAW], r0
+
+    set r0, 0
+    set r1, PE_SEC_TEXT
+    load r2, [V_PE_TEXT_VSIZE]
+    set r3, 0x1000
+    load r4, [V_PE_TEXT_FSIZE]
+    set r5, 0x200
+    set r6, 0x60000020
+    call pe_write_sec
+
+    set r0, 1
+    set r1, PE_SEC_IDATA
+    set r2, 0x1FA
+    load r3, [V_PE_IDATA_RVA]
+    set r4, 0x200
+    load r5, [V_PE_IDATA_RAW]
+    set r6, 0xC0000040
+    call pe_write_sec
+
+    set r0, 2
+    set r1, PE_SEC_BSS
+    set r2, STONE_RAM_TOTAL
+    load r3, [V_PE_BSS_RVA]
+    set r4, 0
+    set r5, 0
+    set r6, 0xC0000080
+    call pe_write_sec
+
+    // --- .text: 32-byte _start + CODE_BUF ---
+    set r7, PE_BUF
+    add r7, 0x200
+    // sub rsp, 40
+    storeb [r7 + 0], 0x48
+    storeb [r7 + 1], 0x83
+    storeb [r7 + 2], 0xEC
+    storeb [r7 + 3], 0x28
+    // lea rcx, [rip + (bssRva - 0x100B)]
+    storeb [r7 + 4], 0x48
+    storeb [r7 + 5], 0x8D
+    storeb [r7 + 6], 0x0D
+    load r0, [V_PE_BSS_RVA]
+    sub r0, 0x100B
+    stored [r7 + 7], r0
+    // lea rdx, [rip + (iatRva - 0x1012)]
+    storeb [r7 + 11], 0x48
+    storeb [r7 + 12], 0x8D
+    storeb [r7 + 13], 0x15
+    load r0, [V_PE_IAT_RVA]
+    sub r0, 0x1012
+    stored [r7 + 14], r0
+    // call __stone_main (+9 -> 0x1020)
+    storeb [r7 + 18], 0xE8
+    stored [r7 + 19], 9
+    // mov rcx, rax
+    storeb [r7 + 23], 0x48
+    storeb [r7 + 24], 0x89
+    storeb [r7 + 25], 0xC1
+    // call [rip + (iatRva - 0x1020)] (ExitProcess)
+    storeb [r7 + 26], 0xFF
+    storeb [r7 + 27], 0x15
+    load r0, [V_PE_IAT_RVA]
+    sub r0, 0x1020
+    stored [r7 + 28], r0
+
+    // Copy CODE_BUF into PE_BUF + 0x200 + 32 (8 bytes/iter + tail!)
+    add r7, 32
+    set r1, CODE_BUF
+    load r2, [V_CODE_LEN]
+bpe_cp_q:
+    cmp r2, 8
+    jl bpe_cp_code
+    load r0, [r1]
+    store [r7], r0
+    add r1, 8
+    add r7, 8
+    sub r2, 8
+    jmp bpe_cp_q
+bpe_cp_code:
+    cmp r2, 0
+    jle bpe_cp_done
+    loadb r0, [r1]
+    storeb [r7], r0
+    inc r1
+    inc r7
+    dec r2
+    jmp bpe_cp_code
+bpe_cp_done:
+
+    // --- .idata Section (13 KERNEL32 imports in 506 bytes <= 512B sector) ---
+    load r7, [V_PE_IDATA_RAW]
+    add r7, PE_BUF
+    load r0, [V_PE_IDATA_RVA]
+    mov r1, r0
+    add r1, 0x30
+    stored [r7 + 0], r1          // OriginalFirstThunk (ILT)
+    mov r1, r0
+    add r1, 0x110
+    stored [r7 + 12], r1         // Name ("KERNEL32.dll")
+    mov r1, r0
+    add r1, 0xA0
+    stored [r7 + 16], r1         // FirstThunk (IAT)
+
+    set r0, PE_DLL_NAME
+    load r1, [V_PE_IDATA_RAW]
+    add r1, 0x110
+    call pe_copy_str
+
+    set r2, 0x120
+    set r0, 0
+    set r1, PE_FN0
+    call pe_add_import
+    set r0, 1
+    set r1, PE_FN1
+    call pe_add_import
+    set r0, 2
+    set r1, PE_FN2
+    call pe_add_import
+    set r0, 3
+    set r1, PE_FN3
+    call pe_add_import
+    set r0, 4
+    set r1, PE_FN4
+    call pe_add_import
+    set r0, 5
+    set r1, PE_FN5
+    call pe_add_import
+    set r0, 6
+    set r1, PE_FN6
+    call pe_add_import
+    set r0, 7
+    set r1, PE_FN7
+    call pe_add_import
+    set r0, 8
+    set r1, PE_FN8
+    call pe_add_import
+    set r0, 9
+    set r1, PE_FN9
+    call pe_add_import
+    set r0, 10
+    set r1, PE_FN10
+    call pe_add_import
+    set r0, 11
+    set r1, PE_FN11
+    call pe_add_import
+    set r0, 12
+    set r1, PE_FN12
+    call pe_add_import
+    ret
+
+// ============================================================================
+// NATIVE IN-RAM JIT EXECUTOR (`stone run`)
+// ============================================================================
+run_jit:
+    // 1. Allocate RWX executable RAM for compiled x86-64 machine code
+    set r0, 0
+    load r1, [V_CODE_LEN]
+    add r1, 4096
+    set r2, 0x3000               // MEM_COMMIT | MEM_RESERVE
+    set r3, 0x40                 // PAGE_EXECUTE_READWRITE
+    sys SYS_VIRTUAL_ALLOC
+    cmp r0, 0
+    jne rj_code_ok
+    set r0, STR_ERR_ALLOC
+    set r1, 0
+    call fatal
+rj_code_ok:
+    store [V_JIT_CODE_PTR], r0
+
+    // 2. Copy compiled binary machine code straight into executable RAM!
+    mov r4, r0                   // raw dest ptr in RWX memory
+    set r5, CODE_BUF
+    load r6, [V_CODE_LEN]
+rj_cp_loop:
+    cmp r6, 0
+    jle rj_cp_done
+    loadb r7, [r5]
+    pokeb r4, r7
+    inc r4
+    inc r5
+    dec r6
+    jmp rj_cp_loop
+rj_cp_done:
+
+    // 3. Allocate fresh 4 MiB flat RAM for the Stone program
+    set r0, 0
+    set r1, STONE_RAM_TOTAL
+    set r2, 0x3000               // MEM_COMMIT | MEM_RESERVE
+    set r3, 0x04                 // PAGE_READWRITE
+    sys SYS_VIRTUAL_ALLOC
+    cmp r0, 0
+    jne rj_ram_ok
+    set r0, STR_ERR_ALLOC
+    set r1, 0
+    call fatal
+rj_ram_ok:
+    store [V_JIT_RAM_PTR], r0
+
+    // 4. Execute the raw x86-64 machine instructions directly on the CPU!
+    load r1, [V_JIT_CODE_PTR]
+    load r2, [V_JIT_RAM_PTR]
+    jitcall r1, r2
+    store [V_EXIT_CODE], r0
+
+    // 5. Free JIT memory & target RAM cleanly
+    load r0, [V_JIT_CODE_PTR]
+    set r1, 0
+    set r2, 0x8000               // MEM_RELEASE
+    sys SYS_VIRTUAL_FREE
+
+    load r0, [V_JIT_RAM_PTR]
+    set r1, 0
+    set r2, 0x8000
+    sys SYS_VIRTUAL_FREE
+    ret
+

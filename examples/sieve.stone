@@ -1,0 +1,82 @@
+// sieve.stone — Sieve of Eratosthenes (all primes up to 200) written in Stone!
+// Uses a byte array directly in Stone RAM at 0x1000..0x10C8 (0 = prime, 1 = composite).
+
+const SIEVE_RAM = 0x1000
+const LIMIT     = 200
+
+data hdr       = "=== Stone Prime Sieve (2..200) ===\n"
+data lbl_cnt   = "\nTotal primes : "
+data lbl_sum   = "Sum of primes: "
+
+    prints hdr
+
+    // Mark 0 and 1 as non-prime
+    storeb [SIEVE_RAM + 0], 1
+    storeb [SIEVE_RAM + 1], 1
+
+    // Outer loop: i = 2 while i * i <= LIMIT
+    set r0, 2
+sieve_outer:
+    mov r1, r0
+    mul r1, r0
+    cmp r1, LIMIT
+    jg sieve_done
+
+    // Check if i is still marked prime (0)
+    mov r2, SIEVE_RAM
+    add r2, r0
+    loadb r3, [r2]
+    cmp r3, 0
+    jne sieve_next_i
+
+    // Mark multiples j = i*i, i*i + i, ... <= LIMIT as composite (1)
+    mov r4, r1
+sieve_mark:
+    cmp r4, LIMIT
+    jg sieve_next_i
+    mov r5, SIEVE_RAM
+    add r5, r4
+    storeb [r5], 1
+    add r4, r0
+    jmp sieve_mark
+
+sieve_next_i:
+    inc r0
+    jmp sieve_outer
+
+sieve_done:
+    // Collect, print, count, and sum all primes
+    set r0, 2            // n
+    set r1, 0            // count (expect 46)
+    set r2, 0            // sum   (expect 4227)
+    set r6, 0            // column counter for nice formatting
+
+print_primes:
+    cmp r0, LIMIT
+    jg summary
+    mov r3, SIEVE_RAM
+    add r3, r0
+    loadb r4, [r3]
+    cmp r4, 0
+    jne next_p
+
+    printn r0
+    putc ' '
+    inc r1
+    add r2, r0
+    inc r6
+    cmp r6, 10
+    jne next_p
+    putc '\n'
+    set r6, 0
+
+next_p:
+    inc r0
+    jmp print_primes
+
+summary:
+    prints lbl_cnt
+    print r1             // EXPECT: 46
+    prints lbl_sum
+    print r2             // EXPECT: 4227
+    halt r1              // exit with prime count = 46

@@ -1,0 +1,55 @@
+// memory.stone — Direct RAM addressing & in-place memory modification
+// Stone gives you 4 MiB of flat RAM addressed directly via [address] or [reg + offset].
+
+const SLOT_A = 0x0100
+const SLOT_B = 0x0108
+const SLOT_C = 0x0110
+
+data title   = "=== Direct Stone RAM Demo ===\n"
+data word    = "Hello, Stone!\n"
+data label_a = "RAM[0x0100] = "
+data label_b = "RAM[0x0108] = "
+data label_c = "RAM[0x0110] (sum) = "
+data before  = "Before RAM poke: "
+data after   = "After  RAM poke: "
+
+    prints title
+
+    // 1. Write 64-bit values directly into RAM addresses
+    store [SLOT_A], 100
+    store [SLOT_B], 234
+
+    // 2. Load from RAM into registers, add, and store back to RAM
+    load r0, [SLOT_A]
+    load r1, [SLOT_B]
+    mov r2, r0
+    add r2, r1
+    store [SLOT_C], r2
+
+    prints label_a
+    load r3, [SLOT_A]
+    print r3
+
+    prints label_b
+    load r3, [SLOT_B]
+    print r3
+
+    prints label_c
+    load r3, [SLOT_C]
+    print r3
+
+    // 3. Mutate a string directly inside RAM byte-by-byte!
+    prints before
+    prints word
+
+    set r4, word
+    storeb [r4 + 7], 'W'     // Replace 'S' with 'W'
+    storeb [r4 + 8], 'o'     // Replace 't' with 'o'
+    storeb [r4 + 9], 'r'     // Replace 'o' with 'r'
+    storeb [r4 + 10], 'l'    // Replace 'n' with 'l'
+    storeb [r4 + 11], 'd'    // Replace 'e' with 'd'
+
+    prints after
+    prints word
+
+    halt 0

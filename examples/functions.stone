@@ -1,0 +1,35 @@
+// functions.stone — Native hardware `call`/`ret`, stack frames, and recursion
+// Computes factorial(10) = 3628800 using real x86-64 CPU call stack!
+
+data msg1 = "factorial("
+data msg2 = ") = "
+
+    set r1, 1
+loop:
+    prints msg1
+    printn r1
+    prints msg2
+
+    mov r0, r1
+    call factorial
+    print r0
+
+    inc r1
+    cmp r1, 10
+    jle loop
+
+    halt 0
+
+// factorial(r0 = n) -> r0 = n!
+factorial:
+    cmp r0, 1
+    jle fact_base
+    push r0             // save n on hardware stack
+    dec r0              // r0 = n - 1
+    call factorial      // r0 = factorial(n - 1)
+    pop r2              // restore n into r2
+    mul r0, r2          // r0 = n * factorial(n - 1)
+    ret
+fact_base:
+    set r0, 1
+    ret

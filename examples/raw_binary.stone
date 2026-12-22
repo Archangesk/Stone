@@ -1,0 +1,32 @@
+// raw_binary.stone — Direct raw binary (0s and 1s) & hex machine code injection!
+//
+// In Stone, `bin` and `raw` emit literal binary bits directly into executable
+// memory for the x86-64 CPU to execute with ZERO translation layer.
+
+data hdr = "=== Raw Binary Machine-Code Injection ===\n"
+data m1  = "Value loaded into r0 using ONLY raw 0s and 1s: "
+data m2  = "Value after raw binary `add r0, 8`: "
+
+    prints hdr
+
+    // 1. Two raw binary NOPs (0x90 = 10010000)
+    bin 10010000 10010000
+
+    // 2. Real x86-64 machine instruction in pure binary: `mov rbx, 34` (r0 = 34)
+    //    01001000 = 0x48 (REX.W 64-bit)
+    //    11000111 = 0xC7 (MOV r/m64, imm32)
+    //    11000011 = 0xC3 (ModRM: dst = rbx = r0)
+    //    00100010 00000000 00000000 00000000 = 34 (32-bit little-endian)
+    bin 01001000 11000111 11000011 00100010 00000000 00000000 00000000
+
+    prints m1
+    print r0
+
+    // 3. Real x86-64 machine instruction in raw hex: `add rbx, 8` (r0 += 8)
+    //    48 83 C3 08
+    raw 0x48, 0x83, 0xC3, 0x08
+
+    prints m2
+    print r0
+
+    halt r0             // exits with 42!

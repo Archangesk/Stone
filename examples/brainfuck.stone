@@ -1,0 +1,125 @@
+// brainfuck.stone — A Complete Brainfuck Interpreter written 100% in Stone!
+// Executes Brainfuck programs directly on Stone's flat 4 MiB RAM tape!
+
+const TAPE_BASE = 0x2000
+const TAPE_SIZE = 30000
+
+data hdr     = "=== Stone Brainfuck Interpreter ===\nOutput: "
+// Classic Brainfuck program that prints "Hello World!\n"
+data bf_code = "++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++."
+
+    prints hdr
+
+    // r0 = ip (index into bf_code in Stone RAM)
+    // r1 = dp (data pointer offset in TAPE_BASE)
+    set r0, bf_code
+    set r1, 0
+
+bf_loop:
+    loadb r2, [r0]
+    cmp r2, 0
+    je bf_done
+
+    cmp r2, '>'
+    je bf_right
+    cmp r2, '<'
+    je bf_left
+    cmp r2, '+'
+    je bf_inc
+    cmp r2, '-'
+    je bf_dec
+    cmp r2, '.'
+    je bf_out
+    cmp r2, '['
+    je bf_open
+    cmp r2, ']'
+    je bf_close
+    jmp bf_next
+
+bf_right:
+    inc r1
+    jmp bf_next
+
+bf_left:
+    dec r1
+    jmp bf_next
+
+bf_inc:
+    mov r3, TAPE_BASE
+    add r3, r1
+    loadb r4, [r3]
+    inc r4
+    and r4, 0xFF
+    storeb [r3], r4
+    jmp bf_next
+
+bf_dec:
+    mov r3, TAPE_BASE
+    add r3, r1
+    loadb r4, [r3]
+    dec r4
+    and r4, 0xFF
+    storeb [r3], r4
+    jmp bf_next
+
+bf_out:
+    mov r3, TAPE_BASE
+    add r3, r1
+    loadb r4, [r3]
+    putc r4
+    jmp bf_next
+
+bf_open:
+    mov r3, TAPE_BASE
+    add r3, r1
+    loadb r4, [r3]
+    cmp r4, 0
+    jne bf_next
+    // Cell is 0 -> scan forward to matching ']'
+    set r5, 1            // nesting depth
+bf_fwd:
+    inc r0
+    loadb r4, [r0]
+    cmp r4, 0
+    je bf_done
+    cmp r4, '['
+    jne bf_fwd_chk_close
+    inc r5
+    jmp bf_fwd
+bf_fwd_chk_close:
+    cmp r4, ']'
+    jne bf_fwd
+    dec r5
+    cmp r5, 0
+    jne bf_fwd
+    jmp bf_next
+
+bf_close:
+    mov r3, TAPE_BASE
+    add r3, r1
+    loadb r4, [r3]
+    cmp r4, 0
+    je bf_next
+    // Cell is non-zero -> scan backward to matching '['
+    set r5, 1            // nesting depth
+bf_back:
+    dec r0
+    loadb r4, [r0]
+    cmp r4, ']'
+    jne bf_back_chk_open
+    inc r5
+    jmp bf_back
+bf_back_chk_open:
+    cmp r4, '['
+    jne bf_back
+    dec r5
+    cmp r5, 0
+    jne bf_back
+    jmp bf_next
+
+bf_next:
+    inc r0
+    jmp bf_loop
+
+bf_done:
+    halt 0

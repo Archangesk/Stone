@@ -1,0 +1,190 @@
+// hexdump.stone — A Reusable Hex + ASCII RAM Memory Dumper written in Stone!
+// Populates a 48-byte region of RAM at 0x0400 with text, raw bytes, and a 64-bit
+// value, then prints a formatted 16-byte-per-row hex & ASCII dump.
+
+const DUMP_ADDR = 0x0400
+
+data hdr    = "=== Stone RAM Hex + ASCII Dumper ===\n"
+data sample = "Stone Direct-Binary RAM!"
+bytes tail  = 0x00, 0x01, 0x02, 0x7F, 0x80, 0xFE, 0xFF, 0x42
+
+    prints hdr
+
+    // Copy sample string (24 bytes) into DUMP_ADDR + 0
+    set r0, sample
+    set r1, DUMP_ADDR
+    set r2, sample_len
+    call mem_copy
+
+    // Copy tail bytes (8 bytes) into DUMP_ADDR + 24
+    set r0, tail
+    set r1, DUMP_ADDR + 24
+    set r2, tail_len
+    call mem_copy
+
+    // Write a 64-bit magic value at DUMP_ADDR + 32 and another at DUMP_ADDR + 40
+    set r0, 0x0123456789ABCDEF
+    store [DUMP_ADDR + 32], r0
+    set r0, 0x21454E4F54530000     // "\0\0STONE!" in little-endian ASCII!
+    store [DUMP_ADDR + 40], r0
+
+    // Dump 48 bytes starting at 0x0400!
+    set r0, DUMP_ADDR
+    set r1, 48
+    call hexdump
+    halt 0
+
+// mem_copy(r0 = src, r1 = dst, r2 = len)
+mem_copy:
+    push r0
+    push r1
+    push r2
+    push r3
+mc_loop:
+    cmp r2, 0
+    jle mc_done
+    loadb r3, [r0]
+    storeb [r1], r3
+    inc r0
+    inc r1
+    dec r2
+    jmp mc_loop
+mc_done:
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// hexdump(r0 = start_addr, r1 = total_len)
+hexdump:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+
+    mov r2, r0           // row_addr
+    mov r3, r0
+    add r3, r1           // end_addr
+
+hd_row:
+    cmp r2, r3
+    jge hd_done
+
+    // Print 4-digit hex address + ": "
+    mov r0, r2
+    call print_hex16
+    putc ':'
+    putc ' '
+
+    // Print up to 16 hex bytes
+    set r4, 0
+hd_hex_col:
+    cmp r4, 16
+    jge hd_ascii_start
+    mov r5, r2
+    add r5, r4
+    cmp r5, r3
+    jge hd_hex_pad
+    loadb r0, [r5]
+    call print_hex8
+    putc ' '
+    jmp hd_hex_next
+hd_hex_pad:
+    putc ' '
+    putc ' '
+    putc ' '
+hd_hex_next:
+    cmp r4, 7
+    jne hd_no_mid
+    putc ' '
+hd_no_mid:
+    inc r4
+    jmp hd_hex_col
+
+hd_ascii_start:
+    putc '|'
+    set r4, 0
+hd_asc_col:
+    cmp r4, 16
+    jge hd_row_end
+    mov r5, r2
+    add r5, r4
+    cmp r5, r3
+    jge hd_row_end
+    loadb r6, [r5]
+    cmp r6, 0x20
+    jl hd_dot
+    cmp r6, 0x7E
+    jg hd_dot
+    putc r6
+    jmp hd_asc_next
+hd_dot:
+    putc '.'
+hd_asc_next:
+    inc r4
+    jmp hd_asc_col
+
+hd_row_end:
+    putc '|'
+    putc '\n'
+    add r2, 16
+    jmp hd_row
+
+hd_done:
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// print_nib(r0 = 0..15)
+print_nib:
+    push r0
+    and r0, 0x0F
+    cmp r0, 10
+    jl pn_09
+    add r0, 7
+pn_09:
+    add r0, '0'
+    putc r0
+    pop r0
+    ret
+
+// print_hex8(r0 = byte)
+print_hex8:
+    push r0
+    push r1
+    mov r1, r0
+    shr r0, 4
+    call print_nib
+    mov r0, r1
+    call print_nib
+    pop r1
+    pop r0
+    ret
+
+// print_hex16(r0 = u16)
+print_hex16:
+    push r0
+    push r1
+    mov r1, r0
+    shr r0, 12
+    call print_nib
+    mov r0, r1
+    shr r0, 8
+    call print_nib
+    mov r0, r1
+    shr r0, 4
+    call print_nib
+    mov r0, r1
+    call print_nib
+    pop r1
+    pop r0
+    ret

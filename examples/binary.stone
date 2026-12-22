@@ -1,0 +1,46 @@
+// binary.stone — Binary literals, bitwise instructions, and hex/binary printing
+
+data hdr   = "=== Stone Binary & Bitwise Ops ===\n"
+data s_a   = "a         = "
+data s_b   = "b         = "
+data s_and = "a AND b   = "
+data s_or  = "a OR  b   = "
+data s_xor = "a XOR b   = "
+data s_shl = "a << 4    = "
+data s_hex = "a in hex  = "
+
+    prints hdr
+
+    set r0, 0b1100_1010
+    set r1, 0b1010_0110
+
+    prints s_a
+    printb r0
+
+    prints s_b
+    printb r1
+
+    mov r2, r0
+    and r2, r1
+    prints s_and
+    printb r2
+
+    mov r2, r0
+    or r2, r1
+    prints s_or
+    printb r2
+
+    mov r2, r0
+    xor r2, r1
+    prints s_xor
+    printb r2
+
+    mov r2, r0
+    shl r2, 4
+    prints s_shl
+    printb r2
+
+    prints s_hex
+    printx r0
+
+    halt 0

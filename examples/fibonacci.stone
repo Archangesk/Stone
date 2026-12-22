@@ -1,0 +1,45 @@
+// fibonacci.stone — Computes Fibonacci numbers directly in Stone RAM
+// Stores fib(0)..fib(14) into 64-bit RAM slots at 0x0200..0x0270,
+// then reads them back from memory and returns fib(10) = 55 as exit code.
+
+const TABLE = 0x0200
+const COUNT = 15
+
+data header = "=== Stone Fibonacci (stored in RAM @ 0x0200) ===\n"
+data sep    = ": "
+
+    prints header
+
+    // Phase 1: compute and store directly into RAM
+    set r0, 0           // a = 0
+    set r1, 1           // b = 1
+    set r2, 0           // i = 0
+    set r3, TABLE       // RAM write pointer
+
+gen_loop:
+    store [r3], r0      // RAM[TABLE + i*8] = fib(i)
+    mov r4, r0
+    add r4, r1          // next = a + b
+    mov r0, r1
+    mov r1, r4
+    add r3, 8
+    inc r2
+    cmp r2, COUNT
+    jl gen_loop
+
+    // Phase 2: read every value back out of RAM and print it
+    set r2, 0
+    set r3, TABLE
+print_loop:
+    printn r2
+    prints sep
+    load r0, [r3]
+    print r0
+    add r3, 8
+    inc r2
+    cmp r2, COUNT
+    jl print_loop
+
+    // Load fib(10) from RAM[0x0200 + 10*8 = 0x0250] and exit with 55
+    load r0, [TABLE + 80]
+    halt r0

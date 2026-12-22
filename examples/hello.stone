@@ -1,0 +1,12 @@
+// hello.stone — Your first Stone program!
+// Run in RAM:    .\stone.exe run examples\hello.stone
+// Build .exe:    .\stone.exe build examples\hello.stone hello.exe
+// Inspect bits:  .\stone.exe inspect examples\hello.stone
+
+data greeting = "Hello from Stone!\n"
+
+    prints greeting
+    set r0, 7
+    mul r0, 6
+    print r0          // prints 42
+    halt 0

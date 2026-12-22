@@ -1,0 +1,1988 @@
+// ============================================================================
+// Stone-View :: 128-bit SSE2 Viewport Blitter & Translucent Telemetry HUD
+// (Uses only v0..v3 = xmm0..xmm3 for strict Win64 ABI compliance!)
+// ============================================================================
+
+// --- L1-Cached BT.709 YUV->BGRA Lookup Tables (11 KiB at 0x4000..0x6BFF) ---
+const LUT_Y          = 0x4000
+const LUT_RV         = 0x4800
+const LUT_GU         = 0x5000
+const LUT_GV         = 0x5800
+const LUT_BU         = 0x6000
+const LUT_CLAMP      = 0x6800
+const LUT_CLAMP_ZERO = 0x6980      // LUT_CLAMP + 384 (handles signed -384..+639 branchlessly!)
+const GLYPH_LUT      = 0x6C00      // 128 x 4B = 512B O(1) ASCII glyph bitmap table (0x6C00..0x6DFF)
+
+const NV_YROW        = 0x01D8
+const NV_UVROW       = 0x01E0
+const NV_STEP        = 0x01E8
+const NV_MAXU        = 0x01F0
+const NV_SPAN_PX     = 0x01F8
+
+data HUD_EMPTY_MSG  = "STONE-VIEW  [O: OPEN | DRAG FILE | WHEEL: ZOOM | 0: FIT | 1: 100% | H: HUD]"
+data HUD_SEP        = " | "
+data HUD_PLAY       = "PLAY"
+data HUD_PAUSE      = "PAUSE"
+data HUD_DEC_LBL    = "DEC "
+data HUD_US_LBL     = "US"
+data HUD_MS_LBL     = "MS"
+data HUD_FPS_LBL    = " FPS"
+data HUD_FRM_LBL    = "F "
+
+// yuv_lut_init() -> builds BT.709 integer YUV tables & branchless clamp LUT once at startup (~2 us)
+yuv_lut_init:
+    push r0
+    push r1
+    push r2
+    push r3
+
+    // Build 256-entry qword LUTs for Y, RV, GU, GV, BU
+    set r0, 0
+yli_256:
+    cmp r0, 256
+    jge yli_clamp
+    // LUT_Y[i] = ((i - 16) * 298 + 128) >> 8
+    mov r1, r0
+    sub r1, 16
+    mul r1, 298
+    add r1, 128
+    sar r1, 8
+    store [r0 * 8 + LUT_Y], r1
+
+    mov r2, r0
+    sub r2, 128                    // d = i - 128
+    // LUT_RV[i] = (459 * d) >> 8  (BT.709)
+    mov r1, r2
+    mul r1, 459
+    sar r1, 8
+    store [r0 * 8 + LUT_RV], r1
+    // LUT_GU[i] = (-55 * d) >> 8
+    mov r1, r2
+    mul r1, -55
+    sar r1, 8
+    store [r0 * 8 + LUT_GU], r1
+    // LUT_GV[i] = (-136 * d) >> 8
+    mov r1, r2
+    mul r1, -136
+    sar r1, 8
+    store [r0 * 8 + LUT_GV], r1
+    // LUT_BU[i] = (541 * d) >> 8
+    mov r1, r2
+    mul r1, 541
+    sar r1, 8
+    store [r0 * 8 + LUT_BU], r1
+
+    inc r0
+    jmp yli_256
+
+yli_clamp:
+    // Build 1024-byte branchless clamp table: idx 0..1023 -> val = idx - 384 clamped to [0, 255]
+    set r0, 0
+yli_cl_lp:
+    cmp r0, 1024
+    jge yli_done
+    mov r1, r0
+    sub r1, 384
+    set r2, 0
+    cmp r1, r2
+    cmovl r1, r2
+    set r2, 255
+    cmp r1, r2
+    cmovg r1, r2
+    storeb [r0 + LUT_CLAMP], r1
+    inc r0
+    jmp yli_cl_lp
+
+yli_done:
+    // Build O(1) ASCII GLYPH_LUT[0..127] (both uppercase & lowercase mapped directly -> zero branch!)
+    set r0, GLYPH_LUT
+    set r1, 0
+    set r2, 512
+    fillb r0, r1, r2
+
+    set r0, 0x699996
+    stored [GLYPH_LUT + 192], r0   // '0'
+    set r0, 0x262227
+    stored [GLYPH_LUT + 196], r0   // '1'
+    set r0, 0x69248F
+    stored [GLYPH_LUT + 200], r0   // '2'
+    set r0, 0xE1611E
+    stored [GLYPH_LUT + 204], r0   // '3'
+    set r0, 0x99F111
+    stored [GLYPH_LUT + 208], r0   // '4'
+    set r0, 0xF8E11E
+    stored [GLYPH_LUT + 212], r0   // '5'
+    set r0, 0x78E996
+    stored [GLYPH_LUT + 216], r0   // '6'
+    set r0, 0xF12444
+    stored [GLYPH_LUT + 220], r0   // '7'
+    set r0, 0x696996
+    stored [GLYPH_LUT + 224], r0   // '8'
+    set r0, 0x69711E
+    stored [GLYPH_LUT + 228], r0   // '9'
+
+    set r0, 0x699F99
+    stored [GLYPH_LUT + 260], r0   // 'A'
+    stored [GLYPH_LUT + 388], r0   // 'a'
+    set r0, 0xE9E99E
+    stored [GLYPH_LUT + 264], r0   // 'B'
+    stored [GLYPH_LUT + 392], r0   // 'b'
+    set r0, 0x788887
+    stored [GLYPH_LUT + 268], r0   // 'C'
+    stored [GLYPH_LUT + 396], r0   // 'c'
+    set r0, 0xE9999E
+    stored [GLYPH_LUT + 272], r0   // 'D'
+    stored [GLYPH_LUT + 400], r0   // 'd'
+    set r0, 0xF8E88F
+    stored [GLYPH_LUT + 276], r0   // 'E'
+    stored [GLYPH_LUT + 404], r0   // 'e'
+    set r0, 0xF8E888
+    stored [GLYPH_LUT + 280], r0   // 'F'
+    stored [GLYPH_LUT + 408], r0   // 'f'
+    set r0, 0x78B997
+    stored [GLYPH_LUT + 284], r0   // 'G'
+    stored [GLYPH_LUT + 412], r0   // 'g'
+    set r0, 0x99F999
+    stored [GLYPH_LUT + 288], r0   // 'H'
+    stored [GLYPH_LUT + 416], r0   // 'h'
+    set r0, 0x722227
+    stored [GLYPH_LUT + 292], r0   // 'I'
+    stored [GLYPH_LUT + 420], r0   // 'i'
+    set r0, 0x311996
+    stored [GLYPH_LUT + 296], r0   // 'J'
+    stored [GLYPH_LUT + 424], r0   // 'j'
+    set r0, 0x9ACA99
+    stored [GLYPH_LUT + 300], r0   // 'K'
+    stored [GLYPH_LUT + 428], r0   // 'k'
+    set r0, 0x88888F
+    stored [GLYPH_LUT + 304], r0   // 'L'
+    stored [GLYPH_LUT + 432], r0   // 'l'
+    set r0, 0x9FF999
+    stored [GLYPH_LUT + 308], r0   // 'M'
+    stored [GLYPH_LUT + 436], r0   // 'm'
+    set r0, 0x9DFB99
+    stored [GLYPH_LUT + 312], r0   // 'N'
+    stored [GLYPH_LUT + 440], r0   // 'n'
+    set r0, 0x699996
+    stored [GLYPH_LUT + 316], r0   // 'O'
+    stored [GLYPH_LUT + 444], r0   // 'o'
+    set r0, 0xE99E88
+    stored [GLYPH_LUT + 320], r0   // 'P'
+    stored [GLYPH_LUT + 448], r0   // 'p'
+    set r0, 0x699B61
+    stored [GLYPH_LUT + 324], r0   // 'Q'
+    stored [GLYPH_LUT + 452], r0   // 'q'
+    set r0, 0xE99EA9
+    stored [GLYPH_LUT + 328], r0   // 'R'
+    stored [GLYPH_LUT + 456], r0   // 'r'
+    set r0, 0x78611E
+    stored [GLYPH_LUT + 332], r0   // 'S'
+    stored [GLYPH_LUT + 460], r0   // 's'
+    set r0, 0xE44444
+    stored [GLYPH_LUT + 336], r0   // 'T'
+    stored [GLYPH_LUT + 464], r0   // 't'
+    set r0, 0x999996
+    stored [GLYPH_LUT + 340], r0   // 'U'
+    stored [GLYPH_LUT + 468], r0   // 'u'
+    set r0, 0x999966
+    stored [GLYPH_LUT + 344], r0   // 'V'
+    stored [GLYPH_LUT + 472], r0   // 'v'
+    set r0, 0x999FF9
+    stored [GLYPH_LUT + 348], r0   // 'W'
+    stored [GLYPH_LUT + 476], r0   // 'w'
+    set r0, 0x996699
+    stored [GLYPH_LUT + 352], r0   // 'X'
+    stored [GLYPH_LUT + 480], r0   // 'x'
+    set r0, 0xAA4444
+    stored [GLYPH_LUT + 356], r0   // 'Y'
+    stored [GLYPH_LUT + 484], r0   // 'y'
+    set r0, 0xF1248F
+    stored [GLYPH_LUT + 360], r0   // 'Z'
+    stored [GLYPH_LUT + 488], r0   // 'z'
+
+    set r0, 0x000004
+    stored [GLYPH_LUT + 184], r0   // '.'
+    set r0, 0x040040
+    stored [GLYPH_LUT + 232], r0   // ':'
+    set r0, 0x000E00
+    stored [GLYPH_LUT + 180], r0   // '-'
+    set r0, 0x012480
+    stored [GLYPH_LUT + 188], r0   // '/'
+    set r0, 0x912489
+    stored [GLYPH_LUT + 148], r0   // '%'
+    set r0, 0x444444
+    stored [GLYPH_LUT + 496], r0   // '|'
+    set r0, 0x644446
+    stored [GLYPH_LUT + 364], r0   // '['
+    set r0, 0x622226
+    stored [GLYPH_LUT + 372], r0   // ']'
+    set r0, 0x244442
+    stored [GLYPH_LUT + 160], r0   // '('
+    set r0, 0x422224
+    stored [GLYPH_LUT + 164], r0   // ')'
+    set r0, 0x00000F
+    stored [GLYPH_LUT + 380], r0   // '_'
+    set r0, 0x004E40
+    stored [GLYPH_LUT + 172], r0   // '+'
+
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// --- Camera / View Transform Helpers ---
+
+// view_fit_window() -> fits current media cleanly inside client area below HUD
+view_fit_window:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+
+    load r2, [M_IMG_W]
+    load r3, [M_IMG_H]
+    cmp r2, 1
+    jl vfw_reset
+    cmp r3, 1
+    jl vfw_reset
+
+    load r0, [S_WIN_W]
+    load r1, [S_WIN_H]
+    set r4, 0
+    load r5, [S_SHOW_HUD]
+    cmp r5, 0
+    je vfw_no_hud
+    set r4, V_HUD_H
+vfw_no_hud:
+    sub r1, r4
+    cmp r1, 16
+    jge vfw_h_ok
+    set r1, 16
+vfw_h_ok:
+    // zx = (avail_w << 16) / img_w, zy = (avail_h << 16) / img_h
+    push r0
+    shl r0, 16
+    udiv r0, r2
+    mov r5, r0                     // zx
+    pop r0
+
+    push r1
+    shl r1, 16
+    udiv r1, r3                    // zy
+    cmp r1, r5
+    jge vfw_use_zx
+    mov r5, r1                     // min(zx, zy)
+vfw_use_zx:
+    pop r1
+
+    // Clamp zoom to [4096, 1048576]
+    cmp r5, 4096
+    jge vfw_zmin_ok
+    set r5, 4096
+vfw_zmin_ok:
+    set r6, 1048576
+    cmp r5, r6
+    jle vfw_zmax_ok
+    mov r5, r6
+vfw_zmax_ok:
+    store [V_ZOOM_FP], r5
+
+    // Center image: ox_fp = ((win_w << 16) - img_w * zoom) >> 1
+    mov r6, r0
+    shl r6, 16
+    mov r7, r2
+    mul r7, r5
+    sub r6, r7
+    sar r6, 1
+    store [V_OX_FP], r6
+
+    // oy_fp = (hud_h << 16) + (((avail_h << 16) - img_h * zoom) >> 1)
+    mov r6, r1
+    shl r6, 16
+    mov r7, r3
+    mul r7, r5
+    sub r6, r7
+    sar r6, 1
+    shl r4, 16
+    add r6, r4
+    store [V_OY_FP], r6
+    jmp vfw_done
+
+vfw_reset:
+    set r0, 65536
+    store [V_ZOOM_FP], r0
+    set r0, 0
+    store [V_OX_FP], r0
+    store [V_OY_FP], r0
+vfw_done:
+    set r0, 1
+    store [V_AUTO_FIT], r0
+    store [S_DIRTY], r0
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// view_zoom_100() -> sets exact 1:1 native pixel zoom centered in window
+view_zoom_100:
+    push r0
+    push r1
+    push r2
+    push r3
+    set r0, 0
+    store [V_AUTO_FIT], r0
+    set r0, 65536
+    store [V_ZOOM_FP], r0
+    load r0, [S_WIN_W]
+    load r2, [M_IMG_W]
+    sub r0, r2
+    shl r0, 15                     // ((win_w - img_w) << 16) / 2
+    store [V_OX_FP], r0
+
+    load r1, [S_WIN_H]
+    load r3, [M_IMG_H]
+    set r2, 0
+    load r0, [S_SHOW_HUD]
+    cmp r0, 0
+    je vz1_nh
+    set r2, V_HUD_H
+vz1_nh:
+    sub r1, r2
+    sub r1, r3
+    shl r1, 15
+    shl r2, 16
+    add r1, r2
+    store [V_OY_FP], r1
+    set r0, 1
+    store [S_DIRTY], r0
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// view_zoom_at(r0 = mx, r1 = my, r2 = zoom_in_flag [1=in 1.25x, 0=out 0.8x])
+view_zoom_at:
+    push r3
+    push r4
+    push r5
+    push r6
+
+    load r3, [V_ZOOM_FP]           // old_zoom
+    cmp r3, 1
+    jge vza_z_ok
+    set r3, 65536
+vza_z_ok:
+    mov r4, r3
+    cmp r2, 0
+    je vza_out
+    // zoom in: * 5 / 4
+    mul r4, 5
+    shr r4, 2
+    set r5, 1048576                // max 1600%
+    cmp r4, r5
+    jle vza_apply
+    mov r4, r5
+    jmp vza_apply
+vza_out:
+    // zoom out: * 4 / 5
+    mul r4, 4
+    set r5, 5
+    udiv r4, r5
+    cmp r4, 4096                   // min 6.25%
+    jge vza_apply
+    set r4, 4096
+
+vza_apply:
+    // Keep image point under (mx, my) stationary:
+    // new_ox = (mx << 16) - ((mx << 16) - old_ox) * new_zoom / old_zoom
+    shl r0, 16
+    load r5, [V_OX_FP]
+    mov r6, r0
+    sub r6, r5                     // rel_x (signed)
+    mul r6, r4
+    div r6, r3
+    sub r0, r6
+    store [V_OX_FP], r0
+
+    shl r1, 16
+    load r5, [V_OY_FP]
+    mov r6, r1
+    sub r6, r5                     // rel_y (signed)
+    mul r6, r4
+    div r6, r3
+    sub r1, r6
+    store [V_OY_FP], r1
+
+    store [V_ZOOM_FP], r4
+    set r0, 0
+    store [V_AUTO_FIT], r0
+    set r0, 1
+    store [S_DIRTY], r0
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    ret
+
+// --- O(1) L1-Cached 4x6 Compact HUD Micro-Glyph Lookup (zero branch chain!) ---
+// glyph_mask(r0 = ascii) -> r0 = 24-bit 4x6 bitmap mask (bits 23..20 = row 0 .. bits 3..0 = row 5)
+glyph_mask:
+    cmp r0, 127
+    ja gm_zero
+    loadd r0, [r0 * 4 + GLYPH_LUT]
+    ret
+gm_zero:
+    set r0, 0
+    ret
+
+// draw_text_2x(r0 = str_ram, r1 = x, r2 = y, r3 = bgra_color) -> crisp 2x scaled (8x12) HUD text (64-bit pokeq!)
+draw_text_2x:
+    push r4
+    push r5
+    push r6
+    push r7
+
+    load r6, [S_DIB_W]
+    load r7, [S_DIB_H]
+    store [C_TMP0], r6             // surf_w
+    store [C_TMP1], r7             // surf_h
+    // Pre-pack 64-bit color pair (color | (color << 32)) -> halves pixel stores!
+    mov r6, r3
+    shl r6, 32
+    or r6, r3
+    store [C_TMP2], r6
+
+dt2_char_lp:
+    loadb r4, [r0]
+    cmp r4, 0
+    je dt2_done
+    // Bounds check x + 10 <= surf_w
+    load r5, [C_TMP0]
+    sub r5, 10
+    cmp r1, r5
+    jg dt2_done
+
+    cmp r4, 127
+    ja dt2_next_char
+    loadd r4, [r4 * 4 + GLYPH_LUT]
+    cmp r4, 0
+    je dt2_next_char
+
+    // Render 6 rows x 4 cols at 2x2 pixel blocks using 64-bit pokeq!
+    set r5, 0                      // gy = 0..5
+dt2_row_lp:
+    cmp r5, 6
+    jge dt2_next_char
+    // Compute screen py = y + gy * 2
+    mov r6, r5
+    shl r6, 1
+    add r6, r2
+    cmp r6, 0
+    jl dt2_next_row
+    load r7, [C_TMP1]
+    dec r7
+    cmp r6, r7
+    jge dt2_next_row
+
+    // Row base pointer = S_DIBBITS + (py * surf_w + x) * 4
+    load r7, [C_TMP0]
+    mul r6, r7
+    add r6, r1
+    shl r6, 2
+    load r7, [S_DIBBITS]
+    add r6, r7                     // r6 = row0 dst ptr
+    load r7, [C_TMP0]
+    shl r7, 2                      // r7 = surf_stride
+
+    push r0
+    push r1
+    push r2
+    set r0, 5
+    sub r0, r5
+    shl r0, 2
+    mov r1, r4
+    shr r1, r0
+    and r1, 15                     // r1 = 4-bit row bits
+    load r2, [C_TMP2]              // 64-bit color pair
+
+    // Col 0 (bit 3)
+    mov r0, r1
+    and r0, 8
+    cmp r0, 0
+    je dt2_c1
+    pokeq r6, r2
+    add r6, r7
+    pokeq r6, r2
+    sub r6, r7
+dt2_c1:
+    add r6, 8
+    mov r0, r1
+    and r0, 4
+    cmp r0, 0
+    je dt2_c2
+    pokeq r6, r2
+    add r6, r7
+    pokeq r6, r2
+    sub r6, r7
+dt2_c2:
+    add r6, 8
+    mov r0, r1
+    and r0, 2
+    cmp r0, 0
+    je dt2_c3
+    pokeq r6, r2
+    add r6, r7
+    pokeq r6, r2
+    sub r6, r7
+dt2_c3:
+    add r6, 8
+    mov r0, r1
+    and r0, 1
+    cmp r0, 0
+    je dt2_c_end
+    pokeq r6, r2
+    add r6, r7
+    pokeq r6, r2
+dt2_c_end:
+    pop r2
+    pop r1
+    pop r0
+
+dt2_next_row:
+    inc r5
+    jmp dt2_row_lp
+
+dt2_next_char:
+    add r1, 10                     // 8px glyph + 2px spacing
+    inc r0
+    jmp dt2_char_lp
+
+dt2_done:
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    ret
+
+// --- String Formatting Helpers for Live HUD ---
+
+// buf_append_str(r1 = dst_ram, r0 = src_ram) -> advances r1
+buf_append_str:
+    push r0
+    push r2
+bas_lp:
+    loadb r2, [r0]
+    cmp r2, 0
+    je bas_done
+    storeb [r1], r2
+    inc r0
+    inc r1
+    jmp bas_lp
+bas_done:
+    storeb [r1], 0
+    pop r2
+    pop r0
+    ret
+
+// buf_append_uint(r1 = dst_ram, r0 = unsigned_val) -> appends decimal digits, advances r1
+buf_append_uint:
+    push r0
+    push r2
+    push r3
+    push r4
+    cmp r0, 0
+    jne bau_nz
+    set r2, '0'
+    storeb [r1], r2
+    inc r1
+    storeb [r1], 0
+    jmp bau_done
+bau_nz:
+    set r3, 0                      // digit count
+bau_div:
+    cmp r0, 0
+    je bau_emit
+    mov r2, r0
+    set r4, 10
+    umod r2, r4
+    udiv r0, r4
+    add r2, '0'
+    push r2
+    inc r3
+    jmp bau_div
+bau_emit:
+    cmp r3, 0
+    je bau_term
+    pop r2
+    storeb [r1], r2
+    inc r1
+    dec r3
+    jmp bau_emit
+bau_term:
+    storeb [r1], 0
+bau_done:
+    pop r4
+    pop r3
+    pop r2
+    pop r0
+    ret
+
+// find_basename(r0 = path_ram) -> r0 = pointer to filename after last '\\' or '/'
+find_basename:
+    push r1
+    push r2
+    mov r1, r0
+fb_lp:
+    loadb r2, [r0]
+    cmp r2, 0
+    je fb_done
+    inc r0
+    cmp r2, '\\'
+    je fb_mark
+    cmp r2, '/'
+    je fb_mark
+    jmp fb_lp
+fb_mark:
+    mov r1, r0
+    jmp fb_lp
+fb_done:
+    mov r0, r1
+    pop r2
+    pop r1
+    ret
+
+// build_hud_string() -> formats HUD_TEXT_BUF with live telemetry
+build_hud_string:
+    push r0
+    push r1
+    push r2
+
+    load r0, [M_IMG_W]
+    cmp r0, 0
+    jg bhs_have_media
+    set r0, HUD_EMPTY_MSG
+    set r1, HUD_TEXT_BUF
+    call str_copy
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+bhs_have_media:
+    set r1, HUD_TEXT_BUF
+    // [DECODER]
+    set r2, '['
+    storeb [r1], r2
+    inc r1
+    load r0, [M_DEC_TAG]
+    cmp r0, 0
+    jne bhs_tag_ok
+    set r0, TAG_NONE
+bhs_tag_ok:
+    call buf_append_str
+    set r2, ']'
+    storeb [r1], r2
+    inc r1
+    set r2, ' '
+    storeb [r1], r2
+    inc r1
+
+    // Basename (max 28 chars)
+    set r0, PATH_ANSI
+    call find_basename
+    set r2, 0
+bhs_fn_lp:
+    cmp r2, 28
+    jge bhs_fn_done
+    loadb r3, [r0]
+    cmp r3, 0
+    je bhs_fn_done
+    storeb [r1], r3
+    inc r0
+    inc r1
+    inc r2
+    jmp bhs_fn_lp
+bhs_fn_done:
+    storeb [r1], 0
+
+    // " | WxH"
+    set r0, HUD_SEP
+    call buf_append_str
+    load r0, [M_IMG_W]
+    call buf_append_uint
+    set r2, 'X'
+    storeb [r1], r2
+    inc r1
+    load r0, [M_IMG_H]
+    call buf_append_uint
+
+    // " | ZOOM%"
+    set r0, HUD_SEP
+    call buf_append_str
+    load r0, [V_ZOOM_FP]
+    mul r0, 100
+    add r0, 32768
+    shr r0, 16
+    call buf_append_uint
+    set r2, '%'
+    storeb [r1], r2
+    inc r1
+    storeb [r1], 0
+
+    // Video PLAY/PAUSE + Frame count OR Image decode time
+    load r0, [M_IS_VIDEO]
+    cmp r0, 0
+    je bhs_img_dec
+    set r0, HUD_SEP
+    call buf_append_str
+    load r0, [M_PLAYING]
+    cmp r0, 0
+    je bhs_v_pause
+    set r0, HUD_PLAY
+    jmp bhs_v_st
+bhs_v_pause:
+    set r0, HUD_PAUSE
+bhs_v_st:
+    call buf_append_str
+    set r0, HUD_SEP
+    call buf_append_str
+    set r0, HUD_FRM_LBL
+    call buf_append_str
+    load r0, [M_VID_FRAMES]
+    call buf_append_uint
+    jmp bhs_fps
+
+bhs_img_dec:
+    set r0, HUD_SEP
+    call buf_append_str
+    set r0, HUD_DEC_LBL
+    call buf_append_str
+    load r0, [S_DECODE_US]
+    cmp r0, 1000
+    jge bhs_dec_ms
+    call buf_append_uint
+    set r0, HUD_US_LBL
+    call buf_append_str
+    jmp bhs_fps
+bhs_dec_ms:
+    // Show ms with 1 decimal: (us / 100) => int . tenth
+    set r2, 100
+    udiv r0, r2
+    mov r2, r0
+    set r3, 10
+    udiv r0, r3
+    umod r2, r3
+    call buf_append_uint
+    set r3, '.'
+    storeb [r1], r3
+    inc r1
+    mov r0, r2
+    call buf_append_uint
+    set r0, HUD_MS_LBL
+    call buf_append_str
+
+bhs_fps:
+    set r0, HUD_SEP
+    call buf_append_str
+    load r0, [S_FPS_TENTHS]
+    mov r2, r0
+    set r3, 10
+    udiv r0, r3
+    umod r2, r3
+    call buf_append_uint
+    set r3, '.'
+    storeb [r1], r3
+    inc r1
+    mov r0, r2
+    call buf_append_uint
+    set r0, HUD_FPS_LBL
+    call buf_append_str
+
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// fill_span_bgra(r0 = dst_ptr, r1 = px_count, v0 = splatted_bg, r2 = bg_color)
+// Cache-line unrolled SSE2 fill with scalar 0..3px tail; preserves r0, r1, r2, v0, r4..r7!
+fill_span_bgra:
+    cmp r1, 0
+    jle fsb_done
+    push r0
+    push r1
+    push r3
+    mov r3, r1
+    shr r3, 2                      // 16-byte vector count (4 px/vec)
+    cmp r3, 0
+    je fsb_tail
+    vfill4 r0, v0, r3
+    shl r3, 4
+    add r0, r3
+fsb_tail:
+    and r1, 3
+fsb_tlp:
+    cmp r1, 0
+    je fsb_ret
+    poked r0, r2
+    add r0, 4
+    dec r1
+    jmp fsb_tlp
+fsb_ret:
+    pop r3
+    pop r1
+    pop r0
+fsb_done:
+    ret
+
+// ============================================================================
+// MAIN SSE2 FRAME RENDERER (Zero-Overdraw Backdrop -> Media Blit -> SSE2 HUD)
+// ============================================================================
+// render_frame() -> renders full viewport directly into S_DIBBITS, records S_FRAME_US
+render_frame:
+    push r0
+    push r1
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+
+    load r6, [S_DIBBITS]
+    cmp r6, 0
+    je rf_done
+    load r4, [S_DIB_W]
+    load r5, [S_DIB_H]
+    cmp r4, 1
+    jl rf_done
+    cmp r5, 1
+    jl rf_done
+
+    call qpc_now
+    push r0                        // [sp+0] = frame start QPC
+
+    // Prepare SSE2 backdrop fill color (#14161A) — only drawn where media does NOT cover!
+    set r2, 0xFF14161A
+    vmovd v0, r2
+    vsplatd v0, v0
+
+    // 1. Check if valid decoded image/video is present
+    load r2, [M_IMG_W]
+    load r3, [M_IMG_H]
+    cmp r2, 1
+    jl rf_full_bg
+    cmp r3, 1
+    jl rf_full_bg
+    load r0, [M_VID_IS_NV12]
+    cmp r0, 1
+    je rf_chk_nv12_ptr
+    load r0, [M_PIXELS]
+    cmp r0, 0
+    je rf_full_bg
+    jmp rf_calc_rect
+rf_chk_nv12_ptr:
+    load r0, [M_NV12_Y_PTR]
+    cmp r0, 0
+    je rf_full_bg
+    jmp rf_calc_rect
+
+rf_full_bg:
+    mov r0, r6
+    mov r1, r4
+    mul r1, r5
+    set r2, 0xFF14161A
+    call fill_span_bgra
+    jmp rf_hud
+
+rf_calc_rect:
+    // Compute visible screen rectangle [sx0..sx1) x [sy0..sy1)
+    load r0, [V_ZOOM_FP]           // zoom_fp
+    load r1, [V_OX_FP]             // ox_fp
+    mov r6, r1
+    add r6, 65535
+    sar r6, 16
+    cmp r6, 0
+    jge rf_sx0_ok
+    set r6, 0
+rf_sx0_ok:
+    mov r7, r2
+    mul r7, r0
+    add r7, r1
+    sar r7, 16
+    cmp r7, r4
+    jle rf_sx1_ok
+    mov r7, r4
+rf_sx1_ok:
+    cmp r6, r7
+    jge rf_full_bg_reload          // horizontally offscreen -> clear whole surface
+
+    store [C_TMP0], r6             // sx0
+    store [C_TMP1], r7             // sx1
+
+    load r1, [V_OY_FP]             // oy_fp
+    mov r6, r1
+    add r6, 65535
+    sar r6, 16
+    cmp r6, 0
+    jge rf_sy0_ok
+    set r6, 0
+rf_sy0_ok:
+    mov r7, r3
+    mul r7, r0
+    add r7, r1
+    sar r7, 16
+    cmp r7, r5
+    jle rf_sy1_ok
+    mov r7, r5
+rf_sy1_ok:
+    cmp r6, r7
+    jge rf_full_bg_reload          // vertically offscreen -> clear whole surface
+
+    store [C_TMP2], r6             // sy0
+    store [C_TMP3], r7             // sy1
+
+    // 2. ZERO-OVERDRAW BORDER-ONLY SSE2 BACKDROP (0 bytes filled behind opaque media!)
+    set r2, 0xFF14161A
+    // Top border: rows [0..sy0)
+    cmp r6, 0
+    jle rf_bg_bot
+    load r0, [S_DIBBITS]
+    mov r1, r6
+    mul r1, r4
+    call fill_span_bgra
+rf_bg_bot:
+    // Bottom border: rows [sy1..surf_h)
+    load r7, [C_TMP3]
+    cmp r7, r5
+    jge rf_bg_sides
+    mov r1, r5
+    sub r1, r7
+    mul r1, r4
+    mov r0, r7
+    mul r0, r4
+    shl r0, 2
+    load r6, [S_DIBBITS]
+    add r0, r6
+    call fill_span_bgra
+rf_bg_sides:
+    // Left & right pillarboxes for rows [sy0..sy1)
+    load r6, [C_TMP0]              // sx0 (left width)
+    load r7, [C_TMP1]              // sx1
+    mov r1, r4
+    sub r1, r7                     // right width
+    cmp r6, 0
+    jg rf_do_sides
+    cmp r1, 0
+    jle rf_bg_done
+rf_do_sides:
+    push r0                        // preserve zoom_fp!
+    push r2
+    push r3
+    load r3, [C_TMP2]              // sy = sy0
+    mov r2, r4
+    shl r2, 2                      // surf_stride
+    mov r0, r3
+    mul r0, r2
+    load r7, [S_DIBBITS]
+    add r0, r7                     // row dst ptr
+    load r7, [C_TMP3]              // sy1
+    store [NV_STEP], r2            // temp surf_stride
+    set r2, 0xFF14161A
+rf_side_lp:
+    cmp r3, r7
+    jge rf_sides_end
+    // Left strip
+    cmp r6, 0
+    jle rf_side_r
+    mov r1, r6
+    call fill_span_bgra
+rf_side_r:
+    // Right strip
+    load r1, [C_TMP1]
+    mov r5, r4
+    sub r5, r1
+    cmp r5, 0
+    jle rf_side_nx
+    push r0
+    shl r1, 2
+    add r0, r1
+    mov r1, r5
+    call fill_span_bgra
+    pop r0
+rf_side_nx:
+    load r5, [NV_STEP]
+    add r0, r5
+    inc r3
+    jmp rf_side_lp
+rf_sides_end:
+    load r5, [S_DIB_H]
+    pop r3
+    pop r2
+    pop r0
+    jmp rf_bg_done
+
+rf_full_bg_reload:
+    load r0, [S_DIBBITS]
+    mov r1, r4
+    mul r1, r5
+    set r2, 0xFF14161A
+    call fill_span_bgra
+    jmp rf_hud
+
+rf_bg_done:
+    // Reload zoom_fp & image dims cleanly before dispatching blitter!
+    load r0, [V_ZOOM_FP]
+    load r2, [M_IMG_W]
+    load r3, [M_IMG_H]
+    load r4, [S_DIB_W]
+    load r5, [S_DIB_H]
+    // Dispatch Zero-Copy GPU NV12 Viewport-Only Blitter!
+    load r1, [M_VID_IS_NV12]
+    cmp r1, 1
+    je rf_nv12_blit
+
+    // Check fast 1:1 native BGRA pixel path (V_ZOOM_FP == 65536)!
+    cmp r0, 65536
+    jne rf_zoomed_blit
+
+    // --- ULTRA-FAST 1:1 SSE2 ROW-BLIT PATH (vcopy4 directly from M_PIXELS -> S_DIBBITS!) ---
+    load r0, [C_TMP0]              // sx0
+    load r1, [C_TMP1]              // sx1
+    sub r1, r0                     // span_px = sx1 - sx0
+    shl r1, 2                      // span_bytes
+    store [C_TMP4], r1
+
+    // src_x0 = sx0 - (ox_fp >> 16)
+    load r6, [V_OX_FP]
+    sar r6, 16
+    sub r0, r6                     // r0 = src_x0
+    cmp r0, 0
+    jge rf1_sx_ok
+    set r0, 0
+rf1_sx_ok:
+    store [C_TMP5], r0             // src_x0
+
+    // src_y0 = sy0 - (oy_fp >> 16)
+    load r6, [C_TMP2]              // sy = sy0
+    load r7, [V_OY_FP]
+    sar r7, 16
+    mov r1, r6
+    sub r1, r7                     // r1 = src_y
+
+    // Precompute src_stride, dst_stride, starting src_ptr & dst_ptr
+    // dst_ptr = S_DIBBITS + (sy0 * surf_w + sx0) * 4
+    mov r7, r6
+    mul r7, r4
+    load r0, [C_TMP0]
+    add r7, r0
+    shl r7, 2
+    load r0, [S_DIBBITS]
+    add r7, r0                     // r7 = dst_ptr
+
+    // src_ptr = M_PIXELS + (src_y * img_w + src_x0) * 4
+    mov r0, r1
+    mul r0, r2
+    load r1, [C_TMP5]
+    add r0, r1
+    shl r0, 2
+    load r1, [M_PIXELS]
+    add r0, r1                     // r0 = src_ptr
+
+    shl r2, 2                      // r2 = src_stride (img_w * 4)
+    shl r4, 2                      // r4 = dst_stride (surf_w * 4)
+    load r5, [C_TMP3]              // sy1
+    load r3, [C_TMP4]              // span_bytes
+
+rf1_row_lp:
+    cmp r6, r5
+    jge rf_hud
+    vcopy4 r7, r0, r3              // 128-bit SSE2 row blast!
+    add r0, r2
+    add r7, r4
+    inc r6
+    jmp rf1_row_lp
+
+    // --- ZOOMED / SCALED FIXED-POINT DDA PATH (With SSE2 Row-Reuse Cache!) ---
+rf_zoomed_blit:
+    // step_fp = (1 << 32) / zoom_fp
+    set r1, 1
+    shl r1, 32
+    udiv r1, r0                    // r1 = step_fp (16.16 inverse zoom)
+    store [C_TMP4], r1
+
+    // u_start_fp = (((sx0 << 16) - ox_fp) * step_fp) >> 16
+    load r6, [C_TMP0]              // sx0
+    shl r6, 16
+    load r7, [V_OX_FP]
+    sub r6, r7
+    mul r6, r1
+    sar r6, 16
+    cmp r6, 0
+    jge rfz_u_ok
+    set r6, 0
+rfz_u_ok:
+    store [C_TMP5], r6             // u_start_fp
+
+    // v_fp = (((sy0 << 16) - oy_fp) * step_fp) >> 16
+    load r6, [C_TMP2]              // sy0
+    shl r6, 16
+    load r7, [V_OY_FP]
+    sub r6, r7
+    mul r6, r1
+    sar r6, 16
+    cmp r6, 0
+    jge rfz_v_ok
+    set r6, 0
+rfz_v_ok:
+    // Pre-clamp span_px once before Y loop (zero per-pixel clamp inside inner loop!)
+    load r5, [C_TMP1]
+    load r6, [C_TMP0]
+    sub r5, r6                     // full_span
+    load r6, [C_TMP5]              // u_start_fp
+rfz_pcl_lp:
+    cmp r5, 0
+    jle rfz_pcl_dn
+    mov r7, r5
+    dec r7
+    mul r7, r1
+    add r7, r6
+    sar r7, 16
+    cmp r7, r2
+    jl rfz_pcl_dn
+    dec r5
+    jmp rfz_pcl_lp
+rfz_pcl_dn:
+    store [NV_SPAN_PX], r5         // safe un-clamped span_px
+
+    // Save outer state (r0=dst_row, r2=img_w, r3=img_h, r4=surf_w, r6=v_fp, r7=sy)
+    // Wait: we are at setup, so precompute dst_row_ptr for sy0!
+    // Save last_src_y = -1 in C_TMP6, last_dst_row = 0 in C_TMP7
+    set r0, -1
+    store [C_TMP6], r0
+    set r0, 0
+    store [C_TMP7], r0
+
+    load r7, [C_TMP2]              // sy = sy0
+    mov r0, r7
+    mul r0, r4
+    load r1, [C_TMP0]              // sx0
+    add r0, r1
+    shl r0, 2
+    load r1, [S_DIBBITS]
+    add r0, r1                     // r0 = dst_row_ptr
+
+    // Restore v_fp into r6
+    load r1, [C_TMP4]              // step_fp
+    load r6, [C_TMP2]
+    shl r6, 16
+    load r5, [V_OY_FP]
+    sub r6, r5
+    mul r6, r1
+    sar r6, 16
+    cmp r6, 0
+    jge rfz_v_ok2
+    set r6, 0
+rfz_v_ok2:
+
+rfz_y_lp:
+    load r1, [C_TMP3]              // sy1
+    cmp r7, r1
+    jge rf_hud
+
+    // src_y = clamp(v_fp >> 16, 0, img_h - 1)
+    mov r1, r6
+    sar r1, 16
+    set r5, 0
+    cmp r1, r5
+    cmovl r1, r5
+    mov r5, r3
+    dec r5
+    cmp r1, r5
+    cmovg r1, r5
+
+    // Fast row-repeat cache! If zooming in and src_y == last_src_y, SSE2-copy previous rendered row!
+    load r5, [C_TMP6]
+    cmp r1, r5
+    jne rfz_sample_row
+    load r5, [C_TMP7]
+    load r1, [C_TMP1]
+    load r2, [C_TMP0]
+    sub r1, r2
+    shl r1, 2
+    vcopy4 r0, r5, r1
+    load r2, [M_IMG_W]
+    jmp rfz_next_y
+
+rfz_sample_row:
+    store [C_TMP6], r1
+    store [C_TMP7], r0
+
+    mul r1, r2
+    shl r1, 2
+    load r5, [M_PIXELS]
+    add r1, r5                     // r1 = src_row_ptr
+
+    push r0
+    push r2
+    push r3
+    push r4
+    push r6
+    push r7
+
+    // r0=dst, r1=src_row, r2=u_fp, r3=step_fp, r4=safe_span_px (4x unrolled pokeq!)
+    mov r5, r2
+    dec r5                         // max_u (for rare right-edge rounding tail)
+    load r2, [C_TMP5]
+    load r3, [C_TMP4]
+    load r4, [NV_SPAN_PX]
+
+rfz_x_quad:
+    cmp r4, 4
+    jl rfz_x_tail
+    mov r6, r2
+    sar r6, 16
+    add r2, r3
+    shl r6, 2
+    add r6, r1
+    peekd r7, r6                   // px0
+    mov r6, r2
+    sar r6, 16
+    add r2, r3
+    shl r6, 2
+    add r6, r1
+    peekd r6, r6                   // px1
+    shl r6, 32
+    or r7, r6
+    pokeq r0, r7
+
+    mov r6, r2
+    sar r6, 16
+    add r2, r3
+    shl r6, 2
+    add r6, r1
+    peekd r7, r6                   // px2
+    mov r6, r2
+    sar r6, 16
+    add r2, r3
+    shl r6, 2
+    add r6, r1
+    peekd r6, r6                   // px3
+    shl r6, 32
+    or r7, r6
+    add r0, 8
+    pokeq r0, r7
+    add r0, 8
+    sub r4, 4
+    jmp rfz_x_quad
+
+rfz_x_tail:
+    cmp r4, 0
+    jle rfz_x_edge
+    mov r6, r2
+    sar r6, 16
+    shl r6, 2
+    add r6, r1
+    peekd r7, r6
+    poked r0, r7
+    add r0, 4
+    add r2, r3
+    dec r4
+    jmp rfz_x_tail
+
+rfz_x_edge:
+    // Rare 0..1px right-edge rounding tail (bit-exact match with clamped loop!)
+    load r4, [C_TMP1]
+    load r6, [C_TMP0]
+    sub r4, r6
+    load r6, [NV_SPAN_PX]
+    sub r4, r6
+    cmp r4, 0
+    jle rfz_x_done
+    shl r5, 2
+    add r5, r1
+    peekd r7, r5
+rfz_xe_lp:
+    poked r0, r7
+    add r0, 4
+    dec r4
+    cmp r4, 0
+    jg rfz_xe_lp
+
+rfz_x_done:
+    pop r7
+    pop r6
+    pop r4
+    pop r3
+    pop r2
+    pop r0
+
+rfz_next_y:
+    mov r1, r4
+    shl r1, 2
+    add r0, r1
+    load r1, [C_TMP4]
+    add r6, r1
+    inc r7
+    jmp rfz_y_lp
+
+    // --- ZERO-COPY GPU NV12 -> BGRA VIEWPORT-ONLY BRANCHLESS L1-LUT BLITTER ---
+rf_nv12_blit:
+    // Fast 1:1 native pixel zoom (2-pixel chroma-pair pokeq path!)
+    cmp r0, 65536
+    je rf_nv12_1to1
+
+    set r1, 1
+    shl r1, 32
+    udiv r1, r0                    // r1 = step_fp (16.16 inverse zoom)
+    store [C_TMP4], r1
+    store [NV_STEP], r1
+
+    mov r5, r2
+    dec r5
+    store [NV_MAXU], r5            // img_w - 1
+
+    // u_start_fp = (((sx0 << 16) - ox_fp) * step_fp) >> 16
+    load r6, [C_TMP0]
+    shl r6, 16
+    load r7, [V_OX_FP]
+    sub r6, r7
+    mul r6, r1
+    sar r6, 16
+    cmp r6, 0
+    jge rfnv_u_ok
+    set r6, 0
+rfnv_u_ok:
+    store [C_TMP5], r6
+
+    // Pre-clamp span_px ONCE before Y loop!
+    load r5, [C_TMP1]
+    load r7, [C_TMP0]
+    sub r5, r7
+rfnv_pcl_lp:
+    cmp r5, 0
+    jle rfnv_pcl_dn
+    mov r7, r5
+    dec r7
+    mul r7, r1
+    add r7, r6
+    sar r7, 16
+    cmp r7, r2
+    jl rfnv_pcl_dn
+    dec r5
+    jmp rfnv_pcl_lp
+rfnv_pcl_dn:
+    store [NV_SPAN_PX], r5
+
+    // v_fp = (((sy0 << 16) - oy_fp) * step_fp) >> 16
+    load r6, [C_TMP2]
+    shl r6, 16
+    load r7, [V_OY_FP]
+    sub r6, r7
+    mul r6, r1
+    sar r6, 16
+    cmp r6, 0
+    jge rfnv_v_ok
+    set r6, 0
+rfnv_v_ok:
+    set r0, -1
+    store [C_TMP6], r0             // last_src_y
+    set r0, 0
+    store [C_TMP7], r0             // last_dst_row
+
+    // dst_row_ptr for sy0
+    load r7, [C_TMP2]
+    mov r0, r7
+    mul r0, r4
+    load r1, [C_TMP0]
+    add r0, r1
+    shl r0, 2
+    load r1, [S_DIBBITS]
+    add r0, r1                     // r0 = dst_row_ptr
+
+rfnv_y_lp:
+    load r1, [C_TMP3]              // sy1
+    cmp r7, r1
+    jge rf_hud
+
+    mov r1, r6
+    sar r1, 16
+    set r5, 0
+    cmp r1, r5
+    cmovl r1, r5
+    mov r5, r3
+    dec r5
+    cmp r1, r5
+    cmovg r1, r5
+
+    // SSE2 row-reuse cache when zooming in!
+    load r5, [C_TMP6]
+    cmp r1, r5
+    jne rfnv_sample_row
+    load r5, [C_TMP7]
+    load r1, [C_TMP1]
+    load r2, [C_TMP0]
+    sub r1, r2
+    shl r1, 2
+    vcopy4 r0, r5, r1
+    load r2, [M_IMG_W]
+    jmp rfnv_next_y
+
+rfnv_sample_row:
+    store [C_TMP6], r1
+    store [C_TMP7], r0
+
+    load r5, [M_NV12_STRIDE]
+    mov r2, r1
+    mul r2, r5
+    load r1, [M_NV12_Y_PTR]
+    add r2, r1
+    store [NV_YROW], r2
+
+    load r1, [C_TMP6]
+    shr r1, 1
+    mul r1, r5
+    load r2, [M_NV12_UV_PTR]
+    add r1, r2
+    store [NV_UVROW], r1
+
+    push r0
+    push r3
+    push r4
+    push r6
+    push r7
+
+    // r0 = dst_px, r1 = u_fp, r2 = safe_span_px (ZERO per-pixel bounds check!)
+    load r1, [C_TMP5]
+    load r2, [NV_SPAN_PX]
+
+rfnv_x_lp:
+    cmp r2, 0
+    jle rfnv_x_edge
+    mov r3, r1
+    sar r3, 16
+
+    load r6, [NV_YROW]
+    add r6, r3
+    peekb r7, r6                   // Y
+
+    and r3, -2
+    load r6, [NV_UVROW]
+    add r6, r3
+    peekw r4, r6                   // low=U, high=V
+    mov r5, r4
+    shr r5, 8                      // V
+    and r4, 0xFF                   // U
+
+    load r3, [r7 * 8 + LUT_Y]      // C
+    load r6, [r5 * 8 + LUT_RV]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 16
+    set r7, 0xFF000000
+    or r7, r6
+
+    load r6, [r4 * 8 + LUT_GU]
+    add r6, r3
+    load r5, [r5 * 8 + LUT_GV]
+    add r6, r5
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 8
+    or r7, r6
+
+    load r6, [r4 * 8 + LUT_BU]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    or r7, r6
+
+    poked r0, r7
+    add r0, 4
+    load r6, [NV_STEP]
+    add r1, r6
+    dec r2
+    jmp rfnv_x_lp
+
+rfnv_x_edge:
+    // Rare right-edge rounding tail (0..1px, bit-exact checksum match!)
+    load r2, [C_TMP1]
+    load r3, [C_TMP0]
+    sub r2, r3
+    load r3, [NV_SPAN_PX]
+    sub r2, r3
+    cmp r2, 0
+    jle rfnv_x_done
+    load r3, [NV_MAXU]
+    load r6, [NV_YROW]
+    add r6, r3
+    peekb r7, r6
+    and r3, -2
+    load r6, [NV_UVROW]
+    add r6, r3
+    peekw r4, r6
+    mov r5, r4
+    shr r5, 8
+    and r4, 0xFF
+    load r3, [r7 * 8 + LUT_Y]
+    load r6, [r5 * 8 + LUT_RV]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 16
+    set r7, 0xFF000000
+    or r7, r6
+    load r6, [r4 * 8 + LUT_GU]
+    add r6, r3
+    load r5, [r5 * 8 + LUT_GV]
+    add r6, r5
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 8
+    or r7, r6
+    load r6, [r4 * 8 + LUT_BU]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    or r7, r6
+rfnv_xe_lp:
+    poked r0, r7
+    add r0, 4
+    dec r2
+    cmp r2, 0
+    jg rfnv_xe_lp
+
+rfnv_x_done:
+    pop r7
+    pop r6
+    pop r4
+    pop r3
+    pop r0
+    load r2, [M_IMG_W]
+
+rfnv_next_y:
+    mov r1, r4
+    shl r1, 2
+    add r0, r1
+    load r1, [C_TMP4]
+    add r6, r1
+    inc r7
+    jmp rfnv_y_lp
+
+    // --- DEDICATED 1:1 NATIVE NV12 -> BGRA 2-PIXEL CHROMA-PAIR FAST PATH ---
+    // Loads U/V ONCE per 2 pixels, Y0/Y1 via single peekw, writes 2 pixels via single 64-bit pokeq!
+rf_nv12_1to1:
+    load r0, [C_TMP0]              // sx0
+    load r1, [C_TMP1]              // sx1
+    sub r1, r0                     // span_px
+    load r6, [V_OX_FP]
+    sar r6, 16
+    sub r0, r6                     // src_x0
+    set r6, 0
+    cmp r0, r6
+    cmovl r0, r6
+    store [C_TMP5], r0             // src_x0
+    mov r6, r2
+    sub r6, r0                     // img_w - src_x0
+    cmp r1, r6
+    cmovg r1, r6
+    store [NV_SPAN_PX], r1         // safe span_px
+
+    load r7, [C_TMP2]              // sy = sy0
+    load r6, [V_OY_FP]
+    sar r6, 16
+    mov r1, r7
+    sub r1, r6                     // src_y = sy0 - (oy_fp >> 16)
+    set r6, 0
+    cmp r1, r6
+    cmovl r1, r6
+    mov r6, r1                     // r6 = src_y
+
+    // dst_row_ptr = S_DIBBITS + (sy0 * surf_w + sx0) * 4
+    mov r0, r7
+    mul r0, r4
+    load r1, [C_TMP0]
+    add r0, r1
+    shl r0, 2
+    load r1, [S_DIBBITS]
+    add r0, r1                     // r0 = dst_row_ptr
+
+rfnv1_y_lp:
+    load r1, [C_TMP3]              // sy1
+    cmp r7, r1
+    jge rf_hud
+    cmp r6, r3                     // src_y < img_h
+    jge rf_hud
+
+    // Precompute Y row ptr (offset by src_x0) & UV row base ptr
+    load r5, [M_NV12_STRIDE]
+    mov r1, r6
+    mul r1, r5
+    load r2, [M_NV12_Y_PTR]
+    add r1, r2
+    load r2, [C_TMP5]
+    add r1, r2
+    store [NV_YROW], r1
+
+    mov r1, r6
+    shr r1, 1
+    mul r1, r5
+    load r2, [M_NV12_UV_PTR]
+    add r1, r2
+    store [NV_UVROW], r1
+
+    push r0
+    push r3
+    push r4
+    push r6
+    push r7
+
+    // r0 = dst_px, r1 = y_ptr, r2 = cur_src_x, r3 = rem_px
+    load r1, [NV_YROW]
+    load r2, [C_TMP5]
+    load r3, [NV_SPAN_PX]
+    cmp r3, 0
+    jle rfnv1_row_done
+
+    // Leading odd src_x pixel (so pair loop is always UV-aligned!)
+    mov r4, r2
+    and r4, 1
+    cmp r4, 0
+    je rfnv1_prep_pair
+    mov r6, r2
+    and r6, -2
+    load r5, [NV_UVROW]
+    add r6, r5
+    peekw r4, r6
+    mov r5, r4
+    shr r5, 8                      // V
+    and r4, 0xFF                   // U
+    peekb r7, r1                   // Y
+    push r3
+    load r3, [r7 * 8 + LUT_Y]      // C
+    load r6, [r5 * 8 + LUT_RV]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 16
+    set r7, 0xFF000000
+    or r7, r6
+    load r6, [r4 * 8 + LUT_GU]
+    add r6, r3
+    load r5, [r5 * 8 + LUT_GV]
+    add r6, r5
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 8
+    or r7, r6
+    load r6, [r4 * 8 + LUT_BU]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    or r7, r6
+    poked r0, r7
+    pop r3
+    add r0, 4
+    inc r1
+    inc r2
+    dec r3
+
+rfnv1_prep_pair:
+    load r5, [NV_UVROW]
+    add r2, r5                     // r2 = aligned uv_ptr (even byte offset!)
+
+rfnv1_pair_lp:
+    cmp r3, 2
+    jl rfnv1_tail
+    // Load shared U, V ONCE for 2 pixels!
+    peekw r4, r2
+    mov r5, r4
+    shr r5, 8                      // V
+    and r4, 0xFF                   // U
+    load r6, [r5 * 8 + LUT_RV]
+    store [NV_STEP], r6            // RV term
+    load r6, [r4 * 8 + LUT_GU]
+    load r7, [r5 * 8 + LUT_GV]
+    add r6, r7
+    store [NV_MAXU], r6            // GU + GV term
+    load r6, [r4 * 8 + LUT_BU]
+    store [C_TMP4], r6             // BU term
+
+    // Load Y0, Y1 simultaneously via single 16-bit peekw!
+    peekw r4, r1
+    mov r7, r4
+    and r7, 0xFF                   // Y0
+    shr r4, 8                      // Y1
+
+    // Pixel 0 -> r5
+    load r6, [r7 * 8 + LUT_Y]      // C0
+    load r7, [NV_STEP]
+    add r7, r6
+    loadb r7, [r7 + LUT_CLAMP_ZERO]
+    shl r7, 16
+    set r5, 0xFF000000
+    or r5, r7
+    load r7, [NV_MAXU]
+    add r7, r6
+    loadb r7, [r7 + LUT_CLAMP_ZERO]
+    shl r7, 8
+    or r5, r7
+    load r7, [C_TMP4]
+    add r7, r6
+    loadb r7, [r7 + LUT_CLAMP_ZERO]
+    or r5, r7
+
+    // Pixel 1 -> r4
+    load r6, [r4 * 8 + LUT_Y]      // C1
+    load r7, [NV_STEP]
+    add r7, r6
+    loadb r7, [r7 + LUT_CLAMP_ZERO]
+    shl r7, 16
+    set r4, 0xFF000000
+    or r4, r7
+    load r7, [NV_MAXU]
+    add r7, r6
+    loadb r7, [r7 + LUT_CLAMP_ZERO]
+    shl r7, 8
+    or r4, r7
+    load r7, [C_TMP4]
+    add r7, r6
+    loadb r7, [r7 + LUT_CLAMP_ZERO]
+    or r4, r7
+
+    // Single 64-bit write for both pixels!
+    shl r4, 32
+    or r5, r4
+    pokeq r0, r5
+
+    add r0, 8
+    add r1, 2
+    add r2, 2
+    sub r3, 2
+    jmp rfnv1_pair_lp
+
+rfnv1_tail:
+    cmp r3, 0
+    jle rfnv1_row_done
+    peekw r4, r2
+    mov r5, r4
+    shr r5, 8
+    and r4, 0xFF
+    peekb r7, r1
+    load r3, [r7 * 8 + LUT_Y]
+    load r6, [r5 * 8 + LUT_RV]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 16
+    set r7, 0xFF000000
+    or r7, r6
+    load r6, [r4 * 8 + LUT_GU]
+    add r6, r3
+    load r5, [r5 * 8 + LUT_GV]
+    add r6, r5
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    shl r6, 8
+    or r7, r6
+    load r6, [r4 * 8 + LUT_BU]
+    add r6, r3
+    loadb r6, [r6 + LUT_CLAMP_ZERO]
+    or r7, r6
+    poked r0, r7
+
+rfnv1_row_done:
+    pop r7
+    pop r6
+    pop r4
+    pop r3
+    pop r0
+    load r2, [M_IMG_W]
+    mov r1, r4
+    shl r1, 2
+    add r0, r1
+    inc r6
+    inc r7
+    jmp rfnv1_y_lp
+
+    // 3. SSE2 Semi-Transparent Telemetry HUD Bar (vpavgb glass tint!)
+rf_hud:
+    load r0, [S_SHOW_HUD]
+    cmp r0, 0
+    je rf_metrics
+
+    load r4, [S_DIB_W]
+    load r5, [S_DIB_H]
+    set r2, V_HUD_H
+    cmp r5, r2
+    jl rf_metrics
+
+    // Darken top (V_HUD_H - 1) rows with 128-bit SSE2 vpavgb against dark glass #0B1018!
+    load r6, [S_DIBBITS]
+    set r0, 0xFF0B1018
+    vmovd v1, r0
+    vsplatd v1, v1
+
+    mov r1, r4
+    set r2, V_HUD_H
+    dec r2
+    mul r1, r2
+    shr r1, 2                      // 16-byte vector count (4 px/vec)
+rf_hud_blend4:
+    cmp r1, 4
+    jl rf_hud_blend
+    vload v0, r6
+    add r6, 16
+    vload v2, r6
+    add r6, 16
+    vload v3, r6
+    sub r6, 32
+    vpavgb v0, v1
+    vpavgb v0, v1
+    vpavgb v2, v1
+    vpavgb v2, v1
+    vpavgb v3, v1
+    vpavgb v3, v1
+    vstore r6, v0
+    add r6, 16
+    vstore r6, v2
+    add r6, 16
+    vstore r6, v3
+    add r6, 16
+    vload v0, r6
+    vpavgb v0, v1
+    vpavgb v0, v1
+    vstore r6, v0
+    add r6, 16
+    sub r1, 4
+    jmp rf_hud_blend4
+rf_hud_blend:
+    cmp r1, 0
+    jle rf_hud_border
+    vload v0, r6
+    vpavgb v0, v1
+    vpavgb v0, v1
+    vstore r6, v0
+    add r6, 16
+    dec r1
+    jmp rf_hud_blend
+
+rf_hud_border:
+    // Crisp 1px sky-blue accent border (#38BDF8) at row (V_HUD_H - 1)
+    load r6, [S_DIBBITS]
+    set r2, V_HUD_H
+    dec r2
+    mul r2, r4
+    shl r2, 2
+    add r6, r2
+    set r0, 0xFF38BDF8
+    vmovd v2, r0
+    vsplatd v2, v2
+    mov r1, r4
+    shr r1, 2
+    vfill4 r6, v2, r1
+
+    // Build and render crisp 2x HUD telemetry text!
+    call build_hud_string
+    set r0, HUD_TEXT_BUF
+    set r1, 10
+    set r2, 8
+    set r3, 0xFFE2F1FF
+    call draw_text_2x
+
+rf_metrics:
+    // Record render frame duration & smoothed FPS
+    pop r1                         // frame start QPC
+    call qpc_now
+    mov r2, r0
+    sub r0, r1
+    call qpc_to_us
+    store [S_FRAME_US], r0
+
+    // Compute instantaneous FPS * 10 = (S_QPC_FREQ * 10) / delta_since_last_frame
+    load r3, [S_LAST_QPC]
+    store [S_LAST_QPC], r2
+    cmp r3, 0
+    je rf_fps_init
+    sub r2, r3
+    cmp r2, 0
+    jle rf_fps_skip
+    load r0, [S_QPC_FREQ]
+    mul r0, 10
+    udiv r0, r2
+    // Clamp display to 99999 (9999.9 FPS)
+    set r1, 99999
+    cmp r0, r1
+    jle rf_fps_smooth
+    mov r0, r1
+rf_fps_smooth:
+    // Exponential moving average: (old * 7 + new) / 8
+    load r1, [S_FPS_TENTHS]
+    cmp r1, 0
+    je rf_fps_set
+    mul r1, 7
+    add r1, r0
+    shr r1, 3
+    mov r0, r1
+rf_fps_set:
+    store [S_FPS_TENTHS], r0
+    jmp rf_fps_skip
+rf_fps_init:
+    set r0, 600
+    store [S_FPS_TENTHS], r0
+rf_fps_skip:
+    load r0, [S_FRAME_COUNT]
+    inc r0
+    store [S_FRAME_COUNT], r0
+
+rf_done:
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    pop r0
+    ret
+
+// compute_media_checksum() -> r0 = FNV-1a 64-bit hash of M_PIXELS (or NV12 Y plane for zero-copy video)
+compute_media_checksum:
+    push r1
+    push r2
+    push r3
+    push r4
+    load r0, [M_VID_IS_NV12]
+    cmp r0, 1
+    je cmc_nv12
+    load r1, [M_PIXELS]
+    cmp r1, 0
+    je cmc_zero
+    load r2, [M_IMG_W]
+    load r3, [M_IMG_H]
+    mul r2, r3
+    shl r2, 2                      // byte count
+    jmp cmc_run
+cmc_nv12:
+    load r1, [M_NV12_Y_PTR]
+    cmp r1, 0
+    je cmc_zero
+    load r2, [M_NV12_STRIDE]
+    load r3, [M_IMG_H]
+    mul r2, r3                     // full Y luma plane byte count
+cmc_run:
+    set r0, 0xCBF29CE484222325     // FNV-1a offset basis
+    set r4, 0x00000100000001B3     // FNV-1a prime
+cmc_lp:
+    cmp r2, 0
+    jle cmc_done
+    peekb r3, r1
+    xor r0, r3
+    mul r0, r4
+    inc r1
+    dec r2
+    jmp cmc_lp
+cmc_zero:
+    set r0, 0
+cmc_done:
+    pop r4
+    pop r3
+    pop r2
+    pop r1
+    ret
