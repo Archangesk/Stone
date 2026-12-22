@@ -11,6 +11,18 @@ data TAG_WIC     = "WIC-HW"
 data TAG_MF      = "MF-VIDEO"
 data TAG_MF_NV12 = "MF-GPU-NV12"
 
+// --- Size Limits (checked before anything is allocated) ---
+const MEDIA_MAX_DIM  = 65535
+const MEDIA_MAX_PX   = 400000000   // 1.6 GB of BGRA
+const FILE_MAX_BYTES = 0x20000000  // 512 MiB for the pure Stone decoders
+
+const QOI_INDEX      = 0x4000      // 64 recently used colours, 8 bytes each, see decode_qoi_native
+const STRUCT_OVERLAP = 0x2410
+
+// pshufb patterns: four 3-byte pixels -> four 4-byte pixels with a zero alpha byte
+bytes SHUF_BGR24 = 0,1,2,0x80, 3,4,5,0x80, 6,7,8,0x80, 9,10,11,0x80
+bytes SHUF_RGB24 = 2,1,0,0x80, 5,4,3,0x80, 8,7,6,0x80, 11,10,9,0x80
+
 // --- Verified Windows SDK COM GUIDs (Little-Endian 16-byte layout) ---
 bytes GUID_ZERO = 0x00,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
 
@@ -25,8 +37,11 @@ bytes GUID_WIC_BGRA = 0x24,0xC3,0xDD,0x6F, 0x03,0x4E, 0xFE,0x4B, 0xB1,0x85,0x3D,
 bytes GUID_MF_MT_MAJOR    = 0x8E,0xA1,0xEB,0x48, 0xC9,0xF8, 0x87,0x46, 0xBF,0x11,0x0A,0x74,0xC9,0xF9,0x6A,0x8F
 bytes GUID_MF_MT_SUBTYPE  = 0x9A,0x4C,0xE3,0xF7, 0xE8,0x42, 0x14,0x47, 0xB7,0x4B,0xCB,0x29,0xD7,0x2C,0x35,0xE5
 bytes GUID_MF_MT_FSIZE    = 0x3D,0xC3,0x52,0x16, 0xB2,0xD6, 0x12,0x40, 0xB8,0x34,0x72,0x03,0x08,0x49,0xA3,0x7D
+bytes GUID_MF_MT_APERTURE = 0x66,0x87,0x38,0xD7, 0xFE,0x18, 0xC6,0x48, 0xA1,0x77,0xEE,0x89,0x48,0x67,0xC8,0xC4
 bytes GUID_MF_MT_STRIDE   = 0x48,0x4E,0x4B,0x64, 0x02,0x1E, 0x16,0x45, 0xB0,0xEB,0xC0,0x1C,0xA9,0xD4,0x9A,0xC6
 bytes GUID_MF_MT_FRATE    = 0xE8,0xA2,0x59,0xC4, 0x2C,0x3D, 0x44,0x4E, 0xB1,0x32,0xFE,0xE5,0x15,0x6C,0x7B,0xB0
+bytes GUID_MF_MT_MATRIX   = 0x50,0xD4,0x23,0x3E, 0x75,0x2C, 0x25,0x4D, 0xA0,0x0E,0xB9,0x16,0x70,0xD1,0x23,0x27
+bytes GUID_MF_MT_RANGE    = 0xE5,0x8E,0x1B,0xC2, 0x56,0xB9, 0x71,0x40, 0x8D,0xAF,0x32,0x5E,0xDF,0x5C,0xAB,0x11
 bytes GUID_MF_TYPE_VIDEO  = 0x76,0x69,0x64,0x73, 0x00,0x00, 0x10,0x00, 0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71
 bytes GUID_MF_FMT_RGB32   = 0x16,0x00,0x00,0x00, 0x00,0x00, 0x10,0x00, 0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71
 bytes GUID_MF_FMT_NV12    = 0x4E,0x56,0x31,0x32, 0x00,0x00, 0x10,0x00, 0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71
@@ -35,233 +50,237 @@ bytes GUID_MF_HW_XFORM    = 0x1C,0xA9,0x34,0xA6, 0x2B,0x82, 0xB9,0x41, 0xA4,0x94
 bytes GUID_MF_LOW_LAT     = 0x1A,0x89,0x27,0x9C, 0x7A,0xED, 0xE1,0x40, 0x88,0xE8,0xB2,0x27,0x27,0xA0,0x24,0xEE
 bytes GUID_MF_D3D_MAN     = 0xA2,0x2D,0x82,0xEC, 0xE9,0xE1, 0x29,0x4B, 0xA0,0xD8,0x56,0x3C,0x71,0x9F,0x52,0x69
 bytes IID_D3D10_MT        = 0x00,0x4E,0x7E,0x9B, 0x2C,0x34, 0x06,0x41, 0xA1,0x9F,0x4F,0x27,0x04,0xF6,0x89,0xF0
+bytes IID_DXGI_BUFFER     = 0xFA,0x4C,0x17,0xE7, 0x9E,0x1C, 0xB1,0x48, 0x88,0x66,0x62,0x62,0x26,0xBF,0xC2,0x58
+bytes IID_D3D11_TEX2D     = 0xF2,0xAA,0x15,0x6F, 0x08,0xD2, 0x89,0x4E, 0x9A,0xB4,0x48,0x95,0x35,0xD3,0x4F,0x9C
 
-// --- File Helpers ---
+const MF_FIRST_VIDEO = 0xFFFFFFFC
+const MF_ALL_STREAMS = 0xFFFFFFFE
 
-// read_file_header(PATH_ANSI) -> reads up to 16 bytes into FILE_HDR_BUF, returns bytes_read in r0
-read_file_header:
-    push r1
+// ============================================================================
+// FILES & PIXEL BUFFERS
+// ============================================================================
+
+// open_media_file(PATH_WIDE) -> r0 = handle, -1 on failure          clobbers r1
+open_media_file:
+    ptr r0, [PATH_WIDE]
+    store [ARG_MAIN + 0], r0
+    store [ARG_MAIN + 8], 0x80000000 // GENERIC_READ
+    store [ARG_MAIN + 16], 7   // share everything: files still being written open too
+    store [ARG_MAIN + 24], 0
+    store [ARG_MAIN + 32], 3   // OPEN_EXISTING
+    store [ARG_MAIN + 40], 0x80
+    store [ARG_MAIN + 48], 0
+    load r0, [FP_CREATEFILE]
+    set r1, ARG_MAIN
+    callwinx r0, r1
+    ret
+
+// read_at(r0 = hFile, r1 = raw dst, r2 = bytes, r3 = file offset) -> r0 = bytes read, 0 on failure
+read_at:
+    push r3
+    push r4
+    store [STRUCT_OVERLAP + 0], 0
+    store [STRUCT_OVERLAP + 8], 0
+    store [STRUCT_OVERLAP + 16], r3
+    store [STRUCT_OVERLAP + 24], 0
+    store [C_TMP1], 0
+    ptr r3, [C_TMP1]
+    ptr r4, [STRUCT_OVERLAP]
+    sys 3                      // ReadFile
+    and r0, 0xFFFFFFFF
+    je ra_done
+    loadd r0, [C_TMP1]
+ra_done:
+    pop r4
+    pop r3
+    ret
+
+// read_open_file(r0 = hFile) -> r0 = raw VirtualAlloc buf (+64B pad), r1 = file size (0, 0 on failure)
+read_open_file:
     push r2
     push r3
     push r4
     push r5
     push r6
-    ptr r0, [PATH_ANSI]
-    set r1, 0x80000000             // GENERIC_READ
-    set r2, 1                      // FILE_SHARE_READ
+    mov r4, r0                 // r4 = hFile
+    store [C_TMP0], 0
+    ptr r1, [C_TMP0]
+    load r2, [FP_GETFILESIZE]
+    callwin r2
+    and r0, 0xFFFFFFFF
+    je rof_fail
+    load r5, [C_TMP0]          // r5 = file size
+    mov r0, r5
+    dec r0
+    cmp r0, FILE_MAX_BYTES
+    jae rof_fail               // empty or too large
+    mov r0, r5
+    add r0, 64
+    call win_alloc
+    mov r6, r0                 // r6 = buffer
+    cmp r0, 0
+    je rof_fail
     set r3, 0
-    set r4, 3                      // OPEN_EXISTING
-    set r5, 0x80                   // FILE_ATTRIBUTE_NORMAL
-    set r6, 0
-    sys 4                          // CreateFileA
-    cmp r0, -1
-    je rfh_fail
-    push r0
-    ptr r1, [FILE_HDR_BUF]
-    set r2, 16
-    ptr r3, [C_TMP0]
-    set r4, 0
-    sys 3                          // ReadFile
-    pop r0
-    sys 5                          // CloseHandle
-    loadd r0, [C_TMP0]
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    pop r1
-    ret
-rfh_fail:
+rof_chunk:
+    mov r0, r4
+    lea r1, r6 + r3
+    mov r2, r5
+    sub r2, r3
+    call read_at
+    cmp r0, 0
+    je rof_lost                // the file shrank or the drive failed
+    add r3, r0
+    cmp r3, r5
+    jb rof_chunk
+    mov r0, r6
+    mov r1, r5
+    jmp rof_ret
+rof_lost:
+    mov r0, r6
+    call win_free
+rof_fail:
     set r0, 0
+    set r1, 0
+rof_ret:
     pop r6
     pop r5
     pop r4
     pop r3
     pop r2
-    pop r1
     ret
 
 // read_entire_file(PATH_ANSI) -> r0 = raw VirtualAlloc buf (+64B pad), r1 = file_size (0 on fail)
 read_entire_file:
     push r2
-    push r3
-    push r4
-    push r5
-    push r6
-    push r7
-
-    ptr r0, [PATH_ANSI]
-    set r1, 0x80000000
-    set r2, 1
-    set r3, 0
-    set r4, 3
-    set r5, 0x80
-    set r6, 0
-    sys 4
-    cmp r0, -1
-    je ref_fail
-    mov r4, r0                     // r4 = hFile
-
-    // GetFileSizeEx(hFile, &C_TMP0)
-    mov r0, r4
-    ptr r1, [C_TMP0]
-    load r7, [FP_GETFILESIZE]
-    callwin r7
-    cmp r0, 0
-    je ref_close_fail
-    load r5, [C_TMP0]              // r5 = file_size
-    cmp r5, 0
-    jle ref_close_fail
-    // Guard max 512 MiB for pure-CPU file read
-    set r0, 0x20000000
-    cmp r5, r0
-    jg ref_close_fail
-
-    // VirtualAlloc(file_size + 64)
-    mov r0, r5
-    add r0, 64
-    call win_alloc
-    cmp r0, 0
-    je ref_close_fail
-    mov r6, r0                     // r6 = raw_buf
-
-    // Read loop (handles files > 4MB chunks cleanly)
-    set r7, 0                      // bytes_read_total
-ref_rd_lp:
-    cmp r7, r5
-    jge ref_rd_done
-    mov r2, r5
-    sub r2, r7
-    set r0, 0x01000000             // 16 MiB per ReadFile chunk
-    cmp r2, r0
-    jle ref_chunk_ok
+    call path_from_ansi
+    call open_media_file
     mov r2, r0
-ref_chunk_ok:
-    mov r0, r4
-    mov r1, r6
-    add r1, r7
-    ptr r3, [C_TMP1]
-    push r4
-    set r4, 0
-    sys 3
-    pop r4
-    cmp r0, 0
-    je ref_free_fail
-    loadd r0, [C_TMP1]
-    cmp r0, 0
-    je ref_rd_done
-    add r7, r0
-    jmp ref_rd_lp
-
-ref_rd_done:
-    mov r0, r4
-    sys 5
-    mov r0, r6
-    mov r1, r7
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
-
-ref_free_fail:
-    mov r0, r6
-    call win_free
-ref_close_fail:
-    mov r0, r4
-    sys 5
-ref_fail:
     set r0, 0
     set r1, 0
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
+    cmp r2, -1
+    je ref_done
+    mov r0, r2
+    call read_open_file
+    swap r0, r2
+    sys 5                      // CloseHandle
+    mov r0, r2
+ref_done:
     pop r2
     ret
 
-// is_video_extension(PATH_ANSI) -> r0 = 1 if known video ext (.mp4/.mkv/.mov/.avi/.wmv/.m4v/.webm/.mpg), else 0
-is_video_extension:
-    push r1
-    push r2
-    push r3
-    // Find last '.' in PATH_ANSI
-    set r0, PATH_ANSI
-    set r1, 0
-ive_scan:
-    loadb r2, [r0]
-    cmp r2, 0
-    je ive_chk
-    cmp r2, '.'
-    jne ive_next
-    mov r1, r0
-ive_next:
-    inc r0
-    jmp ive_scan
-ive_chk:
-    cmp r1, 0
-    je ive_no
-    // Pack up to 4 lowercase chars after '.' into r3 (little-endian)
-    inc r1
-    set r3, 0
-    set r0, 0                      // shift
-ive_pack:
-    cmp r0, 32
-    jge ive_cmp
-    loadb r2, [r1]
-    cmp r2, 0
-    je ive_cmp
-    // tolower
-    cmp r2, 'A'
-    jl ive_lo_ok
-    cmp r2, 'Z'
-    jg ive_lo_ok
-    add r2, 32
-ive_lo_ok:
-    shl r2, r0
-    or r3, r2
-    add r0, 8
-    inc r1
-    jmp ive_pack
-ive_cmp:
-    // "mp4" = 0x34706D, "mov" = 0x766F6D, "mkv" = 0x766B6D, "avi" = 0x697661
-    // "wmv" = 0x766D77, "m4v" = 0x76346D, "mpg" = 0x67706D, "webm" = 0x6D626577
-    cmp r3, 0x34706D
-    je ive_yes
-    cmp r3, 0x766F6D
-    je ive_yes
-    cmp r3, 0x766B6D
-    je ive_yes
-    cmp r3, 0x697661
-    je ive_yes
-    cmp r3, 0x766D77
-    je ive_yes
-    cmp r3, 0x76346D
-    je ive_yes
-    cmp r3, 0x67706D
-    je ive_yes
-    set r0, 0x6D626577
-    cmp r3, r0
-    je ive_yes
-ive_no:
-    set r0, 0
-    pop r3
-    pop r2
-    pop r1
-    ret
-ive_yes:
+// media_dims_ok(r3 = width, r4 = height) -> r0 = 1 if a picture of this size is acceptable
+media_dims_ok:
+    mov r0, r3
+    dec r0
+    cmp r0, MEDIA_MAX_DIM
+    jae mdo_no
+    mov r0, r4
+    dec r0
+    cmp r0, MEDIA_MAX_DIM
+    jae mdo_no
+    mov r0, r3
+    mul r0, r4
+    cmp r0, MEDIA_MAX_PX
+    ja mdo_no
     set r0, 1
+    ret
+mdo_no:
+    set r0, 0
+    ret
+
+// media_alloc(r3 = width, r4 = height) -> r0 = BGRA buffer for them (0 = unacceptable or no memory)
+media_alloc:
+    call media_dims_ok
+    cmp r0, 0
+    je ma_done
+    mov r0, r3
+    mul r0, r4
+    shl r0, 2
+    jmp ensure_media_pixels
+ma_done:
+    ret
+
+// All picture decoders start by pushing r2..r7 and leave through one of these:
+decode_ok:                     // r0 = tag, r3 = width, r4 = height
+    store [M_IMG_W], r3
+    store [M_IMG_H], r4
+decode_tagged:                 // the size is already stored
+    store [M_DEC_TAG], r0
+    set r0, 1
+    jmp decode_ret
+decode_fail:
+    set r0, 0
+decode_ret:
+    pop r7
+    pop r6
+    pop r5
+    pop r4
     pop r3
     pop r2
-    pop r1
+    ret
+
+// expand_rgb24(r0 = dst, r1 = src, r2 = pixels, r3 = byte order: 0 = B,G,R  1 = R,G,B)
+// 3-byte pixels -> opaque BGRA, 16 pixels per round with pshufb. Touches no byte outside the
+// given pixels, so it needs no padding.                     clobbers r0, r1, r2, r4, r5, v0..v5
+expand_rgb24:
+    cmp r2, 18                 // the fourth load of a round ends 4 bytes into pixel 17
+    jl e24_scalar
+    load r4, [S_HAS_SSSE3]
+    cmp r4, 0
+    je e24_scalar
+    mov r4, r3
+    shl r4, 4
+    ptr r4, [r4 + SHUF_BGR24]
+    vload v5, r4
+    set r4, 0xFF000000
+    vmovd v4, r4
+    vsplatd v4, v4
+e24_round:
+    vload v0, r1
+    vload v1, r1 + 12
+    vload v2, r1 + 24
+    vload v3, r1 + 36
+    vpshufb v0, v5
+    vpshufb v1, v5
+    vpshufb v2, v5
+    vpshufb v3, v5
+    vpor v0, v4
+    vpor v1, v4
+    vpor v2, v4
+    vpor v3, v4
+    vstore r0, v0
+    vstore r0 + 16, v1
+    vstore r0 + 32, v2
+    vstore r0 + 48, v3
+    add r1, 48
+    add r0, 64
+    sub r2, 16
+    cmp r2, 18
+    jge e24_round
+e24_scalar:
+    cmp r2, 0
+    jle e24_done
+e24_pixel:
+    peekb r5, r1 + 2
+    peekw r4, r1
+    shl r5, 16
+    or r4, r5
+    cmp r3, 0
+    je e24_store
+    bswapd r4
+    shr r4, 8
+e24_store:
+    or r4, 0xFF000000
+    poked r0, r4
+    add r1, 3
+    add r0, 4
+    dec r2
+    jne e24_pixel
+e24_done:
     ret
 
 // ============================================================================
-// 1. PURE STONE NATIVE BMP DECODER (24-bit & 32-bit BI_RGB, SSE2 row blit!)
+// 1. PURE STONE NATIVE BMP DECODER (24-bit & 32-bit BI_RGB)
 // ============================================================================
 // decode_bmp_native(r0 = raw_buf, r1 = file_size) -> r0 = 1 ok, 0 fallback
 decode_bmp_native:
@@ -271,255 +290,104 @@ decode_bmp_native:
     push r5
     push r6
     push r7
-
     cmp r1, 54
-    jl dbmp_fail
-    // Verify "BM"
-    peekw r2, r0
-    cmp r2, 0x4D42
-    jne dbmp_fail
-
-    // Header size >= 40
-    mov r2, r0
-    add r2, 14
-    peekd r3, r2
-    cmp r3, 40
-    jl dbmp_fail
-
-    // Compression must be 0 (BI_RGB)
-    mov r2, r0
-    add r2, 30
-    peekd r3, r2
-    cmp r3, 0
-    jne dbmp_fail
-
-    // bpp (24 or 32)
-    mov r2, r0
-    add r2, 28
-    peekw r6, r2                   // r6 = bpp
-    cmp r6, 24
-    je dbmp_bpp_ok
-    cmp r6, 32
-    jne dbmp_fail
-dbmp_bpp_ok:
-
-    // pixel_off
-    mov r2, r0
-    add r2, 10
-    peekd r7, r2                   // r7 = pixel_off
-    cmp r7, r1
-    jge dbmp_fail
-
-    // width & signed height
-    mov r2, r0
-    add r2, 18
-    peekd r3, r2                   // w
-    shl r3, 32
-    sar r3, 32
-    cmp r3, 1
-    jl dbmp_fail
-    cmp r3, 32768
-    jg dbmp_fail
-
-    mov r2, r0
-    add r2, 22
-    peekd r4, r2                   // h_raw (signed)
+    jl decode_fail
+    mov r5, r0                 // r5 = file
+    peekw r2, r5
+    cmp r2, 0x4D42             // "BM"
+    jne decode_fail
+    peekd r2, r5 + 14          // header size
+    cmp r2, 40
+    jl decode_fail
+    peekd r2, r5 + 30          // compression: only BI_RGB here
+    cmp r2, 0
+    jne decode_fail
+    peekw r7, r5 + 28          // r7 = bits per pixel
+    cmp r7, 24
+    je dbmp_depth
+    cmp r7, 32
+    jne decode_fail
+dbmp_depth:
+    peekd r3, r5 + 18          // r3 = width
+    peekd r4, r5 + 22          // r4 = height, negative = rows run top-down
+    set r6, 0
     shl r4, 32
     sar r4, 32
-    set r5, 0                      // r5 = top_down flag
     cmp r4, 0
-    je dbmp_fail
-    jg dbmp_bot_up
+    jge dbmp_size
     neg r4
-    set r5, 1
-dbmp_bot_up:
-    cmp r4, 32768
-    jg dbmp_fail
-
-    // Save raw_buf, file_size, pixel_off, bpp, top_down
-    push r0                        // [sp+16] raw_buf
-    push r1                        // [sp+8]  file_size
-    push r5                        // [sp+0]  top_down
-
-    // Compute needed output bytes = w * h * 4
-    mov r0, r3
-    mul r0, r4
-    shl r0, 2
-    call ensure_media_pixels
+    set r6, 1
+dbmp_size:
+    call media_dims_ok         // from here on the products below cannot overflow
     cmp r0, 0
-    je dbmp_pop_fail
-    mov r2, r0                     // r2 = dst_base (M_PIXELS)
-
-    pop r5                         // top_down
-    pop r1                         // file_size
-    pop r0                         // raw_buf
-
-    // Validate source data bounds
-    // Compute src_stride: 32bpp -> w*4, 24bpp -> (w*3 + 3) & ~3
-    push r0                        // save raw_buf
-    cmp r6, 32
-    je dbmp_32_loop
-
-    // --- 24-bit BGR -> 32-bit BGRA (1 dword load + 1 OR + 1 dword store per px!) ---
-    mov r0, r3
-    mul r0, 3
+    je decode_fail
+    mov r2, r7
+    shr r2, 3
+    mul r2, r3                 // r2 = pixel bytes per row
+    mov r0, r2
     add r0, 3
-    and r0, -4                     // r0 = src_stride
-    // Check pixel_off + src_stride * h <= file_size
-    mov r6, r0
-    mul r6, r4
-    add r6, r7
-    cmp r6, r1
-    jg dbmp_pop1_fail
-
-    pop r6                         // r6 = raw_buf
-    add r6, r7                     // r6 = src_row_ptr (row 0 in file)
-    // Save constants in C_TMP slots: C_TMP0=src_stride, C_TMP1=dst_stride, C_TMP2=w, C_TMP3=h, C_TMP4=top_down, C_TMP5=dst_base
-    store [C_TMP0], r0
-    mov r1, r3
-    shl r1, 2
-    store [C_TMP1], r1
-    store [C_TMP2], r3
-    store [C_TMP3], r4
-    store [C_TMP4], r5
-    store [C_TMP5], r2
-
-    set r7, 0                      // y = 0..h-1
-    set r5, 0xFF000000             // alpha mask
-dbmp24_row:
-    load r0, [C_TMP3]
-    cmp r7, r0
-    jge dbmp_ok
-    // dst_y = top_down ? y : (h - 1 - y)
-    load r1, [C_TMP4]
-    cmp r1, 0
-    jne dbmp24_td
-    dec r0
-    sub r0, r7
-    jmp dbmp24_dy
-dbmp24_td:
-    mov r0, r7
-dbmp24_dy:
-    load r1, [C_TMP1]              // dst_stride
-    mul r0, r1
-    load r1, [C_TMP5]              // dst_base
-    add r0, r1                     // r0 = dst_px
-    mov r1, r6                     // r1 = src_px
-    load r2, [C_TMP2]              // r2 = remaining px (w)
-dbmp24_px:
-    cmp r2, 4
-    jl dbmp24_tail
-    peekd r3, r1                   // px0 [B, G, R, ?]
-    or r3, r5
-    add r1, 3
-    peekd r4, r1                   // px1
-    or r4, r5
-    shl r4, 32
-    or r3, r4
-    pokeq r0, r3
-    add r1, 3
-    peekd r3, r1                   // px2
-    or r3, r5
-    add r1, 3
-    peekd r4, r1                   // px3
-    or r4, r5
-    shl r4, 32
-    or r3, r4
-    add r0, 8
-    pokeq r0, r3
-    add r1, 3
-    add r0, 8
-    sub r2, 4
-    jmp dbmp24_px
-dbmp24_tail:
-    cmp r2, 0
-    je dbmp24_next_row
-    peekd r3, r1
-    or r3, r5
-    poked r0, r3
-    add r1, 3
-    add r0, 4
-    dec r2
-    jmp dbmp24_tail
-dbmp24_next_row:
-    load r0, [C_TMP0]
-    add r6, r0
-    inc r7
-    jmp dbmp24_row
-
-    // --- 32-bit BGRA -> 32-bit BGRA (SSE2 vcopy4 per row!) ---
-dbmp_32_loop:
-    mov r0, r3
-    shl r0, 2                      // r0 = row_bytes (w * 4)
-    mov r6, r0
-    mul r6, r4
-    add r6, r7
-    cmp r6, r1
-    jg dbmp_pop1_fail
-
-    pop r6                         // r6 = raw_buf
-    add r6, r7                     // r6 = src_row_ptr
-    store [C_TMP0], r0             // row_bytes
-    store [C_TMP2], r3             // w
-    store [C_TMP3], r4             // h
-    store [C_TMP4], r5             // top_down
-    store [C_TMP5], r2             // dst_base
-
-    set r7, 0
-dbmp32_row:
-    load r0, [C_TMP3]
-    cmp r7, r0
-    jge dbmp_ok
-    load r1, [C_TMP4]
-    cmp r1, 0
-    jne dbmp32_td
-    dec r0
-    sub r0, r7
-    jmp dbmp32_dy
-dbmp32_td:
-    mov r0, r7
-dbmp32_dy:
-    load r2, [C_TMP0]              // row_bytes
-    mul r0, r2
-    load r1, [C_TMP5]              // dst_base
-    add r0, r1                     // dst_row
-    vcopy4 r0, r6, r2              // 128-bit SSE2 row copy!
-    add r6, r2
-    inc r7
-    jmp dbmp32_row
-
-dbmp_ok:
-    load r3, [C_TMP2]
-    load r4, [C_TMP3]
+    and r0, -4
+    store [C_TMP0], r0         // file bytes per row
+    dec r4
+    mul r0, r4
+    inc r4
+    add r0, r2
+    peekd r2, r5 + 10          // where the pixels start
+    add r0, r2
+    cmp r0, r1                 // the last pixel must lie inside the file
+    ja decode_fail
+    add r5, r2                 // r5 = first source row
+    call media_alloc
+    cmp r0, 0
+    je decode_fail
     store [M_IMG_W], r3
     store [M_IMG_H], r4
-    set r0, TAG_BMP
-    store [M_DEC_TAG], r0
-    set r0, 1
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
 
-dbmp_pop_fail:
-    pop r5
-    pop r1
-    pop r0
-    jmp dbmp_fail
-dbmp_pop1_fail:
-    pop r0
-dbmp_fail:
-    set r0, 0
-    pop r7
-    pop r6
+    mov r1, r3
+    shl r1, 2                  // r1 = destination bytes per row
+    cmp r6, 0
+    jne dbmp_topdown
+    mov r6, r4                 // bottom-up: start with the last row and walk back
+    dec r6
+    mul r6, r1
+    add r0, r6
+    mov r6, r1
+    neg r6
+    jmp dbmp_rows
+dbmp_topdown:
+    mov r6, r1
+dbmp_rows:                     // r0 = destination row, r5 = source row, r6 = destination step
+    cmp r7, 24
+    je dbmp24_start
+dbmp32_row:                    // row by row even if all are contiguous: one huge copy bypasses the cache
+    vcopy4 r0, r5, r1
+    add r5, r1
+    add r0, r6
+    dec r4
+    jne dbmp32_row
+    jmp dbmp_done
+
+dbmp24_start:
+    mov r7, r3                 // r7 = width
+    set r3, 0                  // B,G,R order
+dbmp24_row:
+    push r0
+    push r4
+    push r5
+    mov r1, r5
+    mov r2, r7
+    call expand_rgb24
     pop r5
     pop r4
-    pop r3
-    pop r2
-    ret
+    pop r0
+    load r1, [C_TMP0]
+    add r5, r1
+    add r0, r6
+    dec r4
+    jne dbmp24_row
+dbmp_done:
+    set r0, TAG_BMP
+    jmp decode_tagged
 
 // ============================================================================
 // 2. PURE STONE NATIVE PPM (P6) DECODER
@@ -529,7 +397,7 @@ ppm_skip_ws:
     push r0
 psw_lp:
     cmp r6, r7
-    jge psw_done
+    jae psw_done
     peekb r0, r6
     cmp r0, ' '
     je psw_adv
@@ -544,7 +412,7 @@ psw_lp:
 psw_cmt:
     inc r6
     cmp r6, r7
-    jge psw_done
+    jae psw_done
     peekb r0, r6
     cmp r0, 10
     jne psw_cmt
@@ -555,33 +423,29 @@ psw_done:
     pop r0
     ret
 
-// ppm_read_int(r6 = ptr, r7 = end) -> r0 = val (-1 if none), advances r6
+// ppm_read_int(r6 = ptr, r7 = end) -> r0 = val (-1 if none or absurdly large), advances r6
 ppm_read_int:
     push r1
-    push r2
     call ppm_skip_ws
-    set r0, 0
-    set r2, 0                      // digit count
+    set r0, -1
 pri_lp:
     cmp r6, r7
-    jge pri_done
+    jae pri_done
     peekb r1, r6
-    cmp r1, '0'
-    jl pri_done
-    cmp r1, '9'
-    jg pri_done
     sub r1, '0'
+    cmp r1, 9
+    ja pri_done
+    cmp r0, 0
+    jge pri_add
+    set r0, 0
+pri_add:
     mul r0, 10
     add r0, r1
-    inc r2
     inc r6
-    jmp pri_lp
+    cmp r0, 1000000
+    jl pri_lp
+    set r0, -1                 // endless digits must not wrap around to a valid number
 pri_done:
-    cmp r2, 0
-    jne pri_ok
-    set r0, -1
-pri_ok:
-    pop r2
     pop r1
     ret
 
@@ -593,166 +457,66 @@ decode_ppm_native:
     push r5
     push r6
     push r7
-
     cmp r1, 11
-    jl dppm_fail
+    jl decode_fail
     peekw r2, r0
-    cmp r2, 0x3650                 // "P6"
-    jne dppm_fail
-
-    mov r6, r0
-    add r6, 2
-    mov r7, r0
-    add r7, r1
-
+    cmp r2, 0x3650             // "P6"
+    jne decode_fail
+    lea r6, r0 + 2
+    lea r7, r0 + r1
     call ppm_read_int
-    cmp r0, 1
-    jl dppm_fail
-    cmp r0, 32768
-    jg dppm_fail
-    mov r3, r0                     // w
-
+    mov r3, r0                 // r3 = width
     call ppm_read_int
-    cmp r0, 1
-    jl dppm_fail
-    cmp r0, 32768
-    jg dppm_fail
-    mov r4, r0                     // h
-
+    mov r4, r0                 // r4 = height
     call ppm_read_int
     cmp r0, 255
-    jne dppm_fail
-
-    // Skip single whitespace delimiter after maxval
-    cmp r6, r7
-    jge dppm_fail
-    inc r6
-
-    // Verify remaining bytes >= w * h * 3
+    jne decode_fail
+    inc r6                     // the single whitespace before the pixels
+    call media_dims_ok
+    cmp r0, 0
+    je decode_fail
     mov r2, r3
-    mul r2, r4                     // total_px
-    mov r5, r2
-    mul r5, 3
+    mul r2, r4
+    mov r5, r2                 // r5 = pixels
+    mul r2, 3
     mov r0, r7
     sub r0, r6
-    cmp r0, r5
-    jl dppm_fail
-
-    // Allocate output BGRA buffer
-    mov r0, r2
-    shl r0, 2
-    call ensure_media_pixels
+    cmp r0, r2
+    jl decode_fail
+    call media_alloc
     cmp r0, 0
-    je dppm_fail
-
-    // Convert RGB -> BGRA (0xFFRRGGBB), ZERO push/pop, 2x pokeq unrolled!
-    // Save w & h in C_TMP2/C_TMP3 so r3 & r4 are completely free in inner loop.
-    store [C_TMP2], r3
-    store [C_TMP3], r4
-    // r0 = dst, r6 = src, r2 = remaining pixels, r5 = 0xFF000000
-    set r5, 0xFF000000
-dppm_pair:
-    cmp r2, 2
-    jl dppm_tail
-    peekd r1, r6                   // px0: [R0, G0, B0, ?]
-    mov r3, r1
-    and r3, 0xFF
-    shl r3, 16
-    or r3, r5
-    mov r4, r1
-    and r4, 0xFF00
-    or r3, r4
-    shr r1, 16
-    and r1, 0xFF
-    or r3, r1                      // r3 = 0xFFRR00..BGRA0
-
-    add r6, 3
-    peekd r1, r6                   // px1: [R1, G1, B1, ?]
-    mov r4, r1
-    and r4, 0xFF
-    shl r4, 16
-    or r4, r5
-    mov r7, r1
-    and r7, 0xFF00
-    or r4, r7
-    shr r1, 16
-    and r1, 0xFF
-    or r4, r1                      // r4 = BGRA1
-
-    shl r4, 32
-    or r3, r4
-    pokeq r0, r3
-    add r6, 3
-    add r0, 8
-    sub r2, 2
-    jmp dppm_pair
-
-dppm_tail:
-    cmp r2, 0
-    je dppm_ok
-    peekd r1, r6
-    mov r3, r1
-    and r3, 0xFF
-    shl r3, 16
-    or r3, r5
-    mov r4, r1
-    and r4, 0xFF00
-    or r3, r4
-    shr r1, 16
-    and r1, 0xFF
-    or r3, r1
-    poked r0, r3
-
-dppm_ok:
-    load r3, [C_TMP2]
-    load r4, [C_TMP3]
+    je decode_fail
     store [M_IMG_W], r3
     store [M_IMG_H], r4
+    mov r1, r6
+    mov r2, r5
+    set r3, 1                  // R,G,B order
+    call expand_rgb24
     set r0, TAG_PPM
-    store [M_DEC_TAG], r0
-    set r0, 1
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
-
-dppm_fail:
-    set r0, 0
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
+    jmp decode_tagged
 
 // ============================================================================
 // 3. PURE STONE NATIVE QOI (Quite OK Image) LOSSLESS DECODER
 // ============================================================================
 // bswap32(r0) -> r0 = big-endian to little-endian u32
 bswap32:
-    push r1
-    push r2
-    mov r1, r0
-    and r1, 0xFF
-    shl r1, 24
-    mov r2, r0
-    and r2, 0xFF00
-    shl r2, 8
-    or r1, r2
-    mov r2, r0
-    shr r2, 8
-    and r2, 0xFF00
-    or r1, r2
-    shr r0, 24
-    and r0, 0xFF
-    or r0, r1
-    pop r2
-    pop r1
+    bswapd r0
     ret
+
+// The current colour lives in one register, its four channels spread out so that each has free
+// bits above it:       A 63..56   G 47..40   R 23..16   B 7..0
+// One 64-bit add changes all channels at once and one `and` wraps each of them modulo 256; one
+// multiplication gathers the index hash (R*3 + G*5 + B*7 + A*11) modulo 64 in the top 6 bits; and
+// `v | v >> 32` is the finished BGRA pixel. The bits of the small changes in DIFF and LUMA chunks
+// are moved to their places by multiplications as well: every set bit of the factor is one shift.
+const QOI_FIELDS   = 0xFF00FF0000FF00FF
+const QOI_HASH_MUL = 0x1C000C000014002C // the factors x 4
+const QOI_BLACK    = 0xFF00000000000000 // opaque black, the colour before the first pixel
+const QOI_DIFF_MUL = 0x0000004000001001 // 01rrggbb -> gg at 40, rr at 16, bb at 0
+const QOI_DIFF_GET = 0x0000030000030003
+const QOI_DIFF_ADD = 0x0000FE0000FE00FE // each stored as change + 2
+const QOI_LUMA_MUL = 0x0000010000010001 // 10gggggg -> all three
+const QOI_LUMA_ADD = 0x0000E00000D800D8 // green stored as change + 32, red and blue + 8 more
 
 // decode_qoi_native(r0 = raw_buf, r1 = file_size) -> r0 = 1 ok, 0 fail
 decode_qoi_native:
@@ -762,286 +526,145 @@ decode_qoi_native:
     push r5
     push r6
     push r7
-
-    cmp r1, 22
-    jl dqoi_fail
-    // Verify "qoif" = 0x66696F71
+    cmp r1, 23
+    jl decode_fail
     peekd r2, r0
-    set r3, 0x66696F71
-    cmp r2, r3
-    jne dqoi_fail
-
-    // Width & Height (big-endian u32 at +4, +8)
-    mov r2, r0
-    add r2, 4
-    peekd r2, r2
-    push r0
-    mov r0, r2
-    call bswap32
-    mov r3, r0                     // w
-    pop r0
-
-    mov r2, r0
-    add r2, 8
-    peekd r2, r2
-    push r0
-    mov r0, r2
-    call bswap32
-    mov r4, r0                     // h
-    pop r0
-
-    cmp r3, 1
-    jl dqoi_fail
-    cmp r3, 32768
-    jg dqoi_fail
-    cmp r4, 1
-    jl dqoi_fail
-    cmp r4, 32768
-    jg dqoi_fail
-
-    store [C_TMP2], r3             // w
-    store [C_TMP3], r4             // h
-
-    mov r6, r0
-    add r6, 14                     // src_ptr
-    mov r7, r0
-    add r7, r1
-    sub r7, 8                      // src_end (before 8-byte QOI end marker)
-    store [C_TMP4], r7
-
-    // Allocate output BGRA buffer
-    mov r5, r3
-    mul r5, r4                     // r5 = remaining pixels
-    mov r0, r5
-    shl r0, 2
-    call ensure_media_pixels
+    cmp r2, 0x66696F71         // "qoif"
+    jne decode_fail
+    peekd r3, r0 + 4
+    bswapd r3                  // r3 = width
+    peekd r4, r0 + 8
+    bswapd r4                  // r4 = height
+    lea r6, r0 + 14            // r6 = source
+    lea r5, r0 + r1 - 8        // r5 = end of the chunks (an 8-byte marker follows them)
+    call media_dims_ok
     cmp r0, 0
-    je dqoi_fail
-    mov r7, r0                     // r7 = dst_ptr
-
-    // Zero 64-entry QOI_INDEX (256 bytes)
-    set r0, QOI_INDEX
-    set r1, 0
-    set r2, 256
-    fillb r0, r1, r2
-
-    // Running pixel state (ZERO push/pop hot loop!):
-    // r0 = R, r1 = G, r2 = B, r3 = current packed BGRA (0xAARRGGBB), r5 = remaining_px, r6 = src, r7 = dst
-    // [QOI_ALPHA] = A (start 255), [QOI_A11] = A*11 (start 2805)
-    set r0, 0
-    set r1, 0
-    set r2, 0
-    set r3, 255
-    store [QOI_ALPHA], r3
-    set r3, 2805
-    store [QOI_A11], r3
-    set r3, 0xFF000000
-
-dqoi_lp:
-    cmp r5, 0
-    jle dqoi_ok
-    load r4, [C_TMP4]
-    cmp r6, r4
-    jge dqoi_pad_rest
-
-    peekb r4, r6
-    inc r6
-
-    // Branch-ordered unsigned range dispatch (ZERO push/pop, ZERO mask!)
-    cmp r4, 0x40
-    jl dqoi_op_index
-    cmp r4, 0x80
-    jl dqoi_op_diff
-    cmp r4, 0xC0
-    jl dqoi_op_luma
-    cmp r4, 0xFE
-    jl dqoi_op_run
-    je dqoi_op_rgb
-    jmp dqoi_op_rgba
-
-dqoi_op_rgb:
-    peekb r0, r6
-    inc r6
-    peekb r1, r6
-    inc r6
-    peekb r2, r6
-    inc r6
-    jmp dqoi_hash_emit
-
-dqoi_op_rgba:
-    peekb r0, r6
-    inc r6
-    peekb r1, r6
-    inc r6
-    peekb r2, r6
-    inc r6
-    peekb r4, r6
-    inc r6
-    store [QOI_ALPHA], r4
-    mul r4, 11
-    store [QOI_A11], r4
-    jmp dqoi_hash_emit
-
-dqoi_op_index:
-    // r4 is already 0..63!
-    loadd r3, [r4 * 4 + QOI_INDEX] // packed 0xAARRGGBB
+    je decode_fail
     mov r2, r3
-    and r2, 0xFF
-    mov r1, r3
-    shr r1, 8
-    and r1, 0xFF
-    mov r0, r3
-    shr r0, 16
-    and r0, 0xFF
-    mov r4, r3
-    shr r4, 24
-    store [QOI_ALPHA], r4
-    mul r4, 11
-    store [QOI_A11], r4
-    poked r7, r3
-    add r7, 4
-    dec r5
-    jmp dqoi_lp
-
-dqoi_op_diff:
-    // r4 = 0x40..0x7F; r3 is free scratch (rebuilt in dqoi_hash_emit)
-    mov r3, r4
-    shr r3, 4
-    and r3, 3
-    sub r3, 2
-    add r0, r3
-    and r0, 0xFF
-    mov r3, r4
-    shr r3, 2
-    and r3, 3
-    sub r3, 2
-    add r1, r3
-    and r1, 0xFF
-    and r4, 3
-    sub r4, 2
-    add r2, r4
-    and r2, 0xFF
-    jmp dqoi_hash_emit
-
-dqoi_op_luma:
-    // r4 = 0x80..0xBF -> dg = (r4 & 0x3F) - 32
-    and r4, 0x3F
-    sub r4, 32
-    add r1, r4
-    and r1, 0xFF
-    peekb r3, r6                   // b2 (0..255)
-    inc r6
-    add r0, r4
-    add r2, r4
-    mov r4, r3
-    shr r4, 4                      // (b2 >> 4) is already 0..15
-    sub r4, 8
-    add r0, r4
-    and r0, 0xFF
-    and r3, 15
-    sub r3, 8
-    add r2, r3
-    and r2, 0xFF
-    jmp dqoi_hash_emit
-
-dqoi_op_run:
-    // r3 already holds current packed 0xAARRGGBB! Write 2 pixels at a time via pokeq!
-    and r4, 0x3F
-    inc r4                         // run = 1..62
-    cmp r4, r5
-    cmovg r4, r5
-    sub r5, r4
-    push r0
-    mov r0, r3
-    shl r0, 32
-    or r0, r3                      // packed 64-bit pixel pair
-dqoi_run_pair:
-    cmp r4, 2
-    jl dqoi_run_tail
-    pokeq r7, r0
-    add r7, 8
-    sub r4, 2
-    jmp dqoi_run_pair
-dqoi_run_tail:
-    cmp r4, 0
-    je dqoi_run_done
-    poked r7, r3
-    add r7, 4
-dqoi_run_done:
-    pop r0
-    jmp dqoi_lp
-
-dqoi_hash_emit:
-    // Shift-add hash (ZERO mul!): hash = ([QOI_A11] + R*3 + G*5 + B*7) & 63
-    load r3, [QOI_A11]
-    mov r4, r0
-    shl r4, 1
-    add r4, r0
-    add r3, r4
-    mov r4, r1
-    shl r4, 2
-    add r4, r1
-    add r3, r4
-    mov r4, r2
-    shl r4, 3
-    sub r4, r2
-    add r3, r4
-    and r3, 63
-    store [QOI_CUR_PX], r3         // save hash index
-
-    // Pack BGRA = ([QOI_ALPHA] << 24) | (R << 16) | (G << 8) | B into r3
-    load r3, [QOI_ALPHA]
-    shl r3, 24
-    mov r4, r0
-    shl r4, 16
-    or r3, r4
-    mov r4, r1
-    shl r4, 8
-    or r3, r4
-    or r3, r2
-
-    load r4, [QOI_CUR_PX]
-    stored [r4 * 4 + QOI_INDEX], r3
-    poked r7, r3
-    add r7, 4
-    dec r5
-    jmp dqoi_lp
-
-dqoi_pad_rest:
-    // If truncated before end, fill remaining pixels with current packed pixel r3
-dqoi_pad_lp:
-    cmp r5, 0
-    jle dqoi_ok
-    poked r7, r3
-    add r7, 4
-    dec r5
-    jmp dqoi_pad_lp
-
-dqoi_ok:
-    load r3, [C_TMP2]
-    load r4, [C_TMP3]
+    mul r2, r4                 // r2 = pixels
+    mov r0, r5
+    sub r0, r6
+    mul r0, 62                 // no byte can stand for more than 62 pixels: the header lies
+    cmp r0, r2
+    jb decode_fail
+    call media_alloc
+    cmp r0, 0
+    je decode_fail
     store [M_IMG_W], r3
     store [M_IMG_H], r4
-    set r0, TAG_QOI
-    store [M_DEC_TAG], r0
-    set r0, 1
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
+    mov r7, r0                 // r7 = destination
+    lea r4, r0 + r2*4          // r4 = its end
+    set r0, QOI_INDEX
+    set r1, 0
+    set r2, 64
+    fillq r0, r1, r2
+    set r0, QOI_BLACK          // r0 = current colour
+    peekq r2, r6
+    jmp qoi_chunk
 
-dqoi_fail:
-    set r0, 0
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
+qoi_emit:
+    mov r1, r0
+    shr r1, 32
+    or r1, r0
+    poked r7, r1
+    add r7, 4
+qoi_next:
+    cmp r7, r4
+    jae qoi_done
+    cmp r6, r5
+    jae qoi_short
+    // The next chunk is loaded before the last colour goes into the index: a processor that does not
+    // let loads overtake stores with a pending address would otherwise wait for the hash every time.
+    peekq r2, r6               // r2 = next chunk (the file is padded)
+    mov r1, r0
+    mul r1, QOI_HASH_MUL
+    shr r1, 58
+    store [r1*8 + QOI_INDEX], r0
+qoi_chunk:
+    mov r1, r2
+    and r1, 255
+    cmp r1, 0xC0
+    jb qoi_small
+    cmp r1, 0xFE
+    jb qoi_run
+    mov r3, r2                 // tag, R, G, B, and A for RGBA
+    bswapd r2
+    je qoi_rgb
+    shr r3, 32                 // RGBA brings a new alpha
+    shl r3, 56
+    mov r0, r3
+    inc r6
+qoi_rgb:
+    shr r0, 56                 // RGB keeps it
+    shl r0, 56
+    mov r3, r2
+    and r3, 0xFF00
+    shl r3, 32
+    and r2, 0xFF00FF
+    or r0, r2
+    or r0, r3
+    add r6, 4
+    jmp qoi_emit
+
+qoi_small:
+    inc r6
+    cmp r1, 0x40
+    jb qoi_index
+    cmp r1, 0x80
+    jae qoi_luma
+    and r1, 63
+    mul r1, QOI_DIFF_MUL
+    and r1, QOI_DIFF_GET
+    add r0, r1
+    add r0, QOI_DIFF_ADD
+    and r0, QOI_FIELDS
+    jmp qoi_emit
+
+qoi_luma:                      // second byte rrrrbbbb
+    and r1, 63
+    mul r1, QOI_LUMA_MUL
+    add r0, r1
+    shr r2, 8
+    and r2, 255
+    mov r3, r2
+    shl r3, 12
+    or r2, r3
+    and r2, 0x000F000F
+    add r0, r2
+    add r0, QOI_LUMA_ADD
+    and r0, QOI_FIELDS
+    inc r6
+    jmp qoi_emit
+
+qoi_index:
+    load r0, [r1*8 + QOI_INDEX]
+    jmp qoi_emit
+
+qoi_run:                       // the same colour 1..62 times
+    and r1, 63
+    lea r3, r7 + r1*4 + 4      // r3 = end of the run
+    cmp r3, r4
+    cmova r3, r4
+    inc r6
+qoi_fill:
+    mov r2, r0
+    shr r2, 32
+    or r2, r0
+    vmovd v0, r2
+    vsplatd v0, v0
+qoi_fill4:
+    vstore r7, v0              // up to 3 pixels too many: overwritten next, or in the padding
+    add r7, 16
+    cmp r7, r3
+    jb qoi_fill4
+    mov r7, r3
+    jmp qoi_next
+qoi_short:                     // the file ends early: show what there is
+    mov r3, r4
+    jmp qoi_fill
+qoi_done:
+    set r0, TAG_QOI
+    jmp decode_tagged
 
 // ============================================================================
 // 4. DIRECT COM WIC DECODER (PNG, JPG, GIF, WEBP, TIFF, ICO)
@@ -1053,14 +676,12 @@ wic_ensure_factory:
     jne wef_ok
     call com_ensure_init
     cmp r0, 0
-    je wef_fail
+    je wef_done
     // CoCreateInstance(&CLSID_WIC_FAC, NULL, CLSCTX_INPROC_SERVER=1, &IID_WIC_FAC, &C_WIC_FAC)
     ptr r0, [CLSID_WIC_FAC]
     store [ARG_MAIN + 0], r0
-    set r0, 0
-    store [ARG_MAIN + 8], r0
-    set r0, 1
-    store [ARG_MAIN + 16], r0
+    store [ARG_MAIN + 8], 0
+    store [ARG_MAIN + 16], 1
     ptr r0, [IID_WIC_FAC]
     store [ARG_MAIN + 24], r0
     ptr r0, [C_WIC_FAC]
@@ -1068,72 +689,55 @@ wic_ensure_factory:
     load r0, [FP_COCREATEINST]
     set r1, ARG_MAIN
     callwinx r0, r1
-    mov r1, r0
-    and r1, 0x80000000
-    cmp r1, 0
-    jne wef_fail
-    load r0, [C_WIC_FAC]
+    load r0, [C_WIC_FAC]       // stays 0 on failure
     cmp r0, 0
-    je wef_fail
+    je wef_done
 wef_ok:
     set r0, 1
-    ret
-wef_fail:
-    set r0, 0
+wef_done:
     ret
 
-// decode_wic(PATH_ANSI) -> r0 = 1 ok, 0 fail
+// decode_wic(PATH_ANSI) or decode_wic_path(PATH_WIDE) -> r0 = 1 ok, 0 fail
 decode_wic:
+    call path_from_ansi
+decode_wic_path:
     push r2
     push r3
     push r4
     push r5
     push r6
     push r7
-
     call wic_ensure_factory
     cmp r0, 0
-    je dwic_fail
-
-    set r0, PATH_ANSI
-    set r1, PATH_WIDE
-    call ansi_to_wide
-
-    // Zero COM temp ptrs
-    set r0, 0
-    store [C_TMP0], r0             // decoder
-    store [C_TMP1], r0             // frame
-    store [C_TMP2], r0             // converter
+    je decode_fail
+    store [C_TMP0], 0          // decoder
+    store [C_TMP1], 0          // frame
+    store [C_TMP2], 0          // converter
+    set r7, 0                  // r7 = 1 once the pixels are there
 
     // IWICImagingFactory::CreateDecoderFromFilename (vtable +0x18)
     ptr r0, [PATH_WIDE]
     store [ARG_MAIN + 8], r0
-    set r0, 0
-    store [ARG_MAIN + 16], r0      // pguidVendor = NULL
-    set r0, 0x80000000
-    store [ARG_MAIN + 24], r0      // GENERIC_READ
-    set r0, 0
-    store [ARG_MAIN + 32], r0      // WICDecodeMetadataCacheOnDemand
+    store [ARG_MAIN + 16], 0   // any vendor
+    store [ARG_MAIN + 24], 0x80000000 // GENERIC_READ
+    store [ARG_MAIN + 32], 0   // WICDecodeMetadataCacheOnDemand
     ptr r0, [C_TMP0]
-    store [ARG_MAIN + 40], r0      // ppIDecoder
+    store [ARG_MAIN + 40], r0
     load r0, [C_WIC_FAC]
     set r1, 0x18
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne dwic_cleanup_fail
+    jl dwic_release
 
-    // IWICBitmapDecoder::GetFrame (vtable +0x68)
-    set r0, 0
-    store [ARG_MAIN + 8], r0       // frame index 0
+    // IWICBitmapDecoder::GetFrame(0) (vtable +0x68)
+    store [ARG_MAIN + 8], 0
     ptr r0, [C_TMP1]
-    store [ARG_MAIN + 16], r0      // ppIBitmapFrame
+    store [ARG_MAIN + 16], r0
     load r0, [C_TMP0]
     set r1, 0x68
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne dwic_cleanup_fail
+    jl dwic_release
 
     // IWICImagingFactory::CreateFormatConverter (vtable +0x50)
     ptr r0, [C_TMP2]
@@ -1141,256 +745,166 @@ decode_wic:
     load r0, [C_WIC_FAC]
     set r1, 0x50
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne dwic_cleanup_fail
+    jl dwic_release
 
-    // IWICFormatConverter::Initialize (vtable +0x40)
-    load r0, [C_TMP1]              // pISource = frame
+    // IWICFormatConverter::Initialize(frame, 32bppBGRA, no dither, NULL, 0.0, custom) (vtable +0x40)
+    load r0, [C_TMP1]
     store [ARG_MAIN + 8], r0
-    ptr r0, [GUID_WIC_BGRA]        // dstFormat = 32bppBGRA
+    ptr r0, [GUID_WIC_BGRA]
     store [ARG_MAIN + 16], r0
-    set r0, 0
-    store [ARG_MAIN + 24], r0      // dither = None
-    store [ARG_MAIN + 32], r0      // pIPalette = NULL
-    store [ARG_MAIN + 40], r0      // alphaThresholdPercent = 0.0 (stack arg 5!)
-    store [ARG_MAIN + 48], r0      // paletteTranslate = Custom
+    store [ARG_MAIN + 24], 0
+    store [ARG_MAIN + 32], 0
+    store [ARG_MAIN + 40], 0
+    store [ARG_MAIN + 48], 0
     load r0, [C_TMP2]
     set r1, 0x40
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne dwic_cleanup_fail
+    jl dwic_release
 
     // IWICFormatConverter::GetSize (vtable +0x18)
-    ptr r0, [C_TMP3]               // puiWidth
+    ptr r0, [C_TMP3]
     store [ARG_MAIN + 8], r0
-    ptr r0, [C_TMP4]               // puiHeight
+    ptr r0, [C_TMP4]
     store [ARG_MAIN + 16], r0
     load r0, [C_TMP2]
     set r1, 0x18
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne dwic_cleanup_fail
-
-    loadd r3, [C_TMP3]             // w
-    loadd r4, [C_TMP4]             // h
-    cmp r3, 1
-    jl dwic_cleanup_fail
-    cmp r4, 1
-    jl dwic_cleanup_fail
-
-    mov r5, r3
-    shl r5, 2                      // stride = w * 4
-    mov r6, r5
-    mul r6, r4                     // buf_size = stride * h
-    mov r0, r6
-    call ensure_media_pixels
+    jl dwic_release
+    loadd r3, [C_TMP3]         // r3 = width
+    loadd r4, [C_TMP4]         // r4 = height
+    call media_alloc
     cmp r0, 0
-    je dwic_cleanup_fail
-    mov r7, r0                     // M_PIXELS
+    je dwic_release
 
-    // IWICFormatConverter::CopyPixels (vtable +0x38)
-    set r0, 0
-    store [ARG_MAIN + 8], r0       // prc = NULL (full image)
-    store [ARG_MAIN + 16], r5      // cbStride
-    store [ARG_MAIN + 24], r6      // cbBufferSize
-    store [ARG_MAIN + 32], r7      // pbBuffer
+    // IWICFormatConverter::CopyPixels(whole image, stride, size, buffer) (vtable +0x38)
+    store [ARG_MAIN + 32], r0
+    store [ARG_MAIN + 8], 0
+    mov r0, r3
+    shl r0, 2
+    store [ARG_MAIN + 16], r0
+    mul r0, r4
+    store [ARG_MAIN + 24], r0
     load r0, [C_TMP2]
     set r1, 0x38
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne dwic_cleanup_fail
+    jl dwic_release
+    set r7, 1
 
-    // Release COM objects
-    load r0, [C_TMP2]
-    call com_release
-    load r0, [C_TMP1]
-    call com_release
-    load r0, [C_TMP0]
-    call com_release
-
-    store [M_IMG_W], r3
-    store [M_IMG_H], r4
+dwic_release:
+    set r1, C_TMP2
+    call com_drop
+    set r1, C_TMP1
+    call com_drop
+    set r1, C_TMP0
+    call com_drop
     set r0, TAG_WIC
-    store [M_DEC_TAG], r0
-    set r0, 1
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
-
-dwic_cleanup_fail:
-    load r0, [C_TMP2]
-    call com_release
-    load r0, [C_TMP1]
-    call com_release
-    load r0, [C_TMP0]
-    call com_release
-dwic_fail:
-    set r0, 0
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
+    cmp r7, 1
+    je decode_ok
+    jmp decode_fail
 
 // ============================================================================
 // 5. DIRECT COM MEDIA FOUNDATION HARDWARE VIDEO DECODER (MP4/H.264/HEVC/MOV/MKV)
 // ============================================================================
-// mf_ensure_init() -> r0 = 1 ok, 0 fail
+// Frames are decoded one ahead: while a frame is on screen, the next one is already decoded by
+// the GPU and copied into a CPU-readable staging texture. Showing it then only takes a Map call
+// instead of waiting for the GPU. Frames that never were on the GPU take the locked-buffer path.
+
+// mf_ensure_init() -> r0 = 1 ok, 0 fail                             clobbers r1, r2, r7
 mf_ensure_init:
     load r0, [C_MF_INIT]
     cmp r0, 0
-    jne mfi_ok
+    jne mfi_done
     call com_ensure_init
     cmp r0, 0
-    je mfi_fail
-
-    ptr r0, [DLL_MFPLAT]
-    sys 9
+    je mfi_done
+    set r0, DLL_MFPLAT
+    set r1, FNS_MFPLAT
+    set r2, FP_MFPLAT
+    call load_procs            // only MFCreateDXGIDeviceManager may be missing
+    load r0, [FP_MFCREATETYPE]
     cmp r0, 0
-    je mfi_fail
-    push r0
-    set r1, FN_MFSTARTUP
-    set r2, FP_MFSTARTUP
-    call load_proc
-    pop r0
-    push r0
-    set r1, FN_MFSHUTDOWN
-    set r2, FP_MFSHUTDOWN
-    call load_proc
-    pop r0
-    push r0
-    set r1, FN_MFCREATEATTR
-    set r2, FP_MFCREATEATTR
-    call load_proc
-    pop r0
-    push r0
-    set r1, FN_MFCREATETYPE
-    set r2, FP_MFCREATETYPE
-    call load_proc
-    pop r0
-    set r1, FN_MFCREATEDXGI
-    set r2, FP_MFCREATEDXGI
-    call load_proc
-
-    ptr r0, [DLL_MFREADWRITE]
-    sys 9
-    cmp r0, 0
-    je mfi_fail
-    set r1, FN_MFCREATESR
+    je mfi_done
+    set r0, DLL_MFREADWRITE
+    set r1, FNS_MFREADWRITE
     set r2, FP_MFCREATESR
-    call load_proc
-
-    // MFStartup(MF_VERSION=0x00020070, MFSTARTUP_FULL=0)
-    set r0, 0x00020070
-    set r1, 0
+    call load_procs
+    cmp r0, 0
+    je mfi_done
+    set r0, 0x00020070         // MF_VERSION
+    set r1, 0                  // MFSTARTUP_FULL
     load r7, [FP_MFSTARTUP]
     callwin r7
     and r0, 0x80000000
-    cmp r0, 0
     jne mfi_fail
+    store [C_MF_INIT], 1
+    call d3d11_ensure_dxgi     // GPU decoding (NVDEC/VCN/QuickSync) if this machine has it
     set r0, 1
-    store [C_MF_INIT], r0
-    // Try creating hardware D3D11 DXGI Device Manager for GPU video decoding (NVDEC/VCN/QuickSync!)
-    call d3d11_ensure_dxgi
-mfi_ok:
-    set r0, 1
+mfi_done:
     ret
 mfi_fail:
     set r0, 0
     ret
 
-// d3d11_ensure_dxgi() -> lazily creates hardware ID3D11Device + IMFDXGIDeviceManager (non-fatal if absent)
+// d3d11_ensure_dxgi() -> creates ID3D11Device + IMFDXGIDeviceManager (non-fatal if absent)
+//                                                                   clobbers r0..r2, r7
 d3d11_ensure_dxgi:
-    push r1
-    push r2
-    load r0, [C_DXGI_MAN]
-    cmp r0, 0
-    jne dx_done
     load r0, [FP_MFCREATEDXGI]
     cmp r0, 0
     je dx_done
-
-    ptr r0, [DLL_D3D11]
-    sys 9
-    cmp r0, 0
-    je dx_done
-    set r1, FN_D3D11CREATE
+    set r0, DLL_D3D11
+    set r1, FNS_D3D11
     set r2, FP_D3D11CREATE
-    call load_proc
-    load r0, [FP_D3D11CREATE]
+    call load_procs
     cmp r0, 0
     je dx_done
-
-    // D3D11CreateDevice(NULL, HARDWARE=1, NULL, VIDEO|BGRA=0x820, NULL, 0, SDK=7, &C_D3D_DEV, NULL, &C_D3D_CTX)
-    set r1, 0
-    store [ARG_MAIN + 0], r1
-    set r1, 1                      // D3D_DRIVER_TYPE_HARDWARE
-    store [ARG_MAIN + 8], r1
-    set r1, 0
-    store [ARG_MAIN + 16], r1
-    set r1, 0x820                  // D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT
-    store [ARG_MAIN + 24], r1
-    set r1, 0
-    store [ARG_MAIN + 32], r1
-    store [ARG_MAIN + 40], r1
-    set r1, 7                      // D3D11_SDK_VERSION
-    store [ARG_MAIN + 48], r1
-    ptr r1, [C_D3D_DEV]
-    store [ARG_MAIN + 56], r1
-    set r1, 0
-    store [ARG_MAIN + 64], r1
-    ptr r1, [C_D3D_CTX]
-    store [ARG_MAIN + 72], r1
+    // D3D11CreateDevice(NULL, HARDWARE=1, NULL, VIDEO|BGRA=0x820, NULL, 0, SDK=7, &DEV, NULL, &CTX)
+    store [ARG_MAIN + 0], 0
+    store [ARG_MAIN + 8], 1
+    store [ARG_MAIN + 16], 0
+    store [ARG_MAIN + 24], 0x820
+    store [ARG_MAIN + 32], 0
+    store [ARG_MAIN + 40], 0
+    store [ARG_MAIN + 48], 7
+    ptr r0, [C_D3D_DEV]
+    store [ARG_MAIN + 56], r0
+    store [ARG_MAIN + 64], 0
+    ptr r0, [C_D3D_CTX]
+    store [ARG_MAIN + 72], r0
+    load r0, [FP_D3D11CREATE]
     set r1, ARG_MAIN
     callwinx r0, r1
     and r0, 0x80000000
-    cmp r0, 0
     jne dx_done
 
-    // Enable ID3D10Multithread::SetMultithreadProtected(TRUE) on D3D11 device (required by Media Foundation!)
-    set r0, 0
-    store [C_TMP0], r0
+    // ID3D10Multithread::SetMultithreadProtected(TRUE): Media Foundation shares the device
+    store [C_TMP0], 0
     ptr r0, [IID_D3D10_MT]
     store [ARG_MAIN + 8], r0
     ptr r0, [C_TMP0]
     store [ARG_MAIN + 16], r0
     load r0, [C_D3D_DEV]
-    set r1, 0x00                   // IUnknown::QueryInterface
+    set r1, 0x00               // IUnknown::QueryInterface
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne dx_make_man
+    jl dx_done                 // without the lock the device must not be shared
+    store [ARG_MAIN + 8], 1
     load r0, [C_TMP0]
-    cmp r0, 0
-    je dx_make_man
-    set r1, 1
-    store [ARG_MAIN + 8], r1
-    set r1, 0x28                   // ID3D10Multithread::SetMultithreadProtected
+    set r1, 0x28
     call com_invoke
-    load r0, [C_TMP0]
-    call com_release
+    set r1, C_TMP0
+    call com_drop
 
-dx_make_man:
-    // MFCreateDXGIDeviceManager(&C_DXGI_TOKEN, &C_DXGI_MAN)
+    // MFCreateDXGIDeviceManager(&token, &manager), IMFDXGIDeviceManager::ResetDevice (vtable +0x38)
     ptr r0, [C_DXGI_TOKEN]
     ptr r1, [C_DXGI_MAN]
     load r7, [FP_MFCREATEDXGI]
     callwin r7
     and r0, 0x80000000
-    cmp r0, 0
     jne dx_done
-
-    // IMFDXGIDeviceManager::ResetDevice(C_D3D_DEV, token) (vtable +0x38)
     load r0, [C_D3D_DEV]
     store [ARG_MAIN + 8], r0
     loadd r0, [C_DXGI_TOKEN]
@@ -1398,245 +912,216 @@ dx_make_man:
     load r0, [C_DXGI_MAN]
     set r1, 0x38
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    je dx_done
-    // ResetDevice failed: release manager
-    load r0, [C_DXGI_MAN]
-    call com_release
-    set r0, 0
-    store [C_DXGI_MAN], r0
+    jge dx_done
+    set r1, C_DXGI_MAN
+    call com_drop
 dx_done:
-    pop r2
-    pop r1
     ret
 
-// video_unlock_cur_frame() -> releases currently locked zero-copy NV12 IMFMediaBuffer & IMFSample
-video_unlock_cur_frame:
-    push r0
-    push r1
-    load r0, [C_CUR_BUF]
-    cmp r0, 0
-    je vuc_no_buf
-    set r1, 0x20                   // IMFMediaBuffer::Unlock
-    call com_invoke
-    load r0, [C_CUR_BUF]
-    call com_release
-    set r0, 0
-    store [C_CUR_BUF], r0
-vuc_no_buf:
-    load r0, [C_CUR_SAMPLE]
-    cmp r0, 0
-    je vuc_done
-    call com_release
-    set r0, 0
-    store [C_CUR_SAMPLE], r0
-vuc_done:
-    set r0, 0
-    store [M_NV12_Y_PTR], r0
-    store [M_NV12_UV_PTR], r0
-    pop r1
-    pop r0
-    ret
-
-// video_close()
-video_close:
-    call video_unlock_cur_frame
-    load r0, [C_MF_READER]
-    cmp r0, 0
-    je vc_done
-    call com_release
-    set r0, 0
-    store [C_MF_READER], r0
-vc_done:
-    set r0, 0
-    store [M_IS_VIDEO], r0
-    store [M_PLAYING], r0
-    store [M_VID_EOF], r0
-    store [M_VID_IS_NV12], r0
-    ret
-
-// video_refresh_media_type() -> queries actual negotiated W, H, Stride, FrameRate from C_MF_READER
-video_refresh_media_type:
-    push r1
-    push r2
-    push r3
-    push r4
-    push r5
-
-    set r0, 0
-    store [C_TMP2], r0
-    set r0, 0xFFFFFFFC
-    store [ARG_MAIN + 8], r0
-    ptr r0, [C_TMP2]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_MF_READER]
-    set r1, 0x30                   // GetCurrentMediaType
-    call com_invoke
-    and r0, 0x80000000
-    cmp r0, 0
-    jne vrmt_fail
-
-    // MF_MT_FRAME_SIZE
-    ptr r0, [GUID_MF_MT_FSIZE]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [C_TMP3]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP2]
-    set r1, 0x40
-    call com_invoke
-    and r0, 0x80000000
-    cmp r0, 0
-    jne vrmt_rel_fail
-
-    load r0, [C_TMP3]
-    mov r3, r0
-    shr r3, 32                     // width
-    mov r4, r0
-    and r4, 0xFFFFFFFF             // height
-    cmp r3, 1
-    jl vrmt_rel_fail
-    cmp r4, 1
-    jl vrmt_rel_fail
-    store [M_IMG_W], r3
-    store [M_IMG_H], r4
-
-    // MF_MT_DEFAULT_STRIDE
-    ptr r0, [GUID_MF_MT_STRIDE]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [C_TMP4]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP2]
-    set r1, 0x38
-    call com_invoke
-    and r0, 0x80000000
-    cmp r0, 0
-    jne vrmt_def_stride
-    loadd r5, [C_TMP4]
-    shl r5, 32
-    sar r5, 32
-    cmp r5, 0
-    jne vrmt_stride_ok
-vrmt_def_stride:
-    mov r5, r3
-    load r0, [M_VID_IS_NV12]
-    cmp r0, 1
-    je vrmt_stride_ok              // NV12 default stride = width (1 byte/luma sample)
-    shl r5, 2                      // RGB32 default stride = width * 4
-vrmt_stride_ok:
-    store [M_VID_STRIDE], r5
-
-    // MF_MT_FRAME_RATE (keep existing if missing)
-    ptr r0, [GUID_MF_MT_FRATE]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [C_TMP5]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP2]
-    set r1, 0x40
-    call com_invoke
-    and r0, 0x80000000
-    cmp r0, 0
-    jne vrmt_fps_done
-    load r0, [C_TMP5]
-    mov r1, r0
-    shr r1, 32
-    mov r2, r0
-    and r2, 0xFFFFFFFF
+// video_release_frame(): gives back the staging texture or buffer the current frame is shown from
+//                                                                   clobbers r0, r1, r2
+video_release_frame:
+    load r1, [M_MAPPED]
     cmp r1, 0
-    jle vrmt_fps_done
-    cmp r2, 0
-    jle vrmt_fps_done
-    store [M_VID_FPS_NUM], r1
-    store [M_VID_FPS_DEN], r2
-    load r0, [S_QPC_FREQ]
-    mul r0, r2
-    udiv r0, r1
-    store [M_VID_INT_QPC], r0
-vrmt_fps_done:
-    load r0, [C_TMP2]
-    call com_release
-    set r0, 1
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    pop r1
-    ret
-
-vrmt_rel_fail:
-    load r0, [C_TMP2]
-    call com_release
-vrmt_fail:
-    set r0, 0
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    pop r1
-    ret
-
-// video_seek_start() -> rewinds active IMFSourceReader to 0
-video_seek_start:
-    load r0, [C_MF_READER]
-    cmp r0, 0
-    je vss_done
-    call video_unlock_cur_frame
-    set r0, STRUCT_PROPVAR
-    set r1, 0
-    set r2, 24
-    fillb r0, r1, r2
-    set r0, 20                     // VT_I8
-    storew [STRUCT_PROPVAR + 0], r0
-    // IMFSourceReader::SetCurrentPosition (vtable +0x40)
-    ptr r0, [GUID_ZERO]
+    je vrf_buffer
+    store [M_MAPPED], 0
+    dec r1
+    mul r1, 24
+    load r0, [r1 + M_STAGING]
     store [ARG_MAIN + 8], r0
-    ptr r0, [STRUCT_PROPVAR]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_MF_READER]
-    set r1, 0x40
+    store [ARG_MAIN + 16], 0
+    load r0, [C_D3D_CTX]
+    set r1, 0x78               // ID3D11DeviceContext::Unmap
     call com_invoke
-    set r0, 0
-    store [M_VID_EOF], r0
-    store [M_VID_PTS_MS], r0
-vss_done:
+vrf_buffer:
+    load r0, [C_CUR_BUF]
+    cmp r0, 0
+    je vrf_done
+    set r1, 0x20               // IMFMediaBuffer::Unlock
+    call com_invoke
+    set r1, C_CUR_BUF
+    call com_drop
+    set r1, C_CUR_SAMPLE
+    call com_drop
+vrf_done:
+    store [M_NV12_Y_PTR], 0
+    store [M_NV12_UV_PTR], 0
     ret
 
-// video_step_frame() -> decodes next frame (zero-copy NV12 or SSE2 RGB32); r0 = 1 ok, 0 EOF/err
-video_step_frame:
-    push r2
+// video_close()                                                     clobbers r0, r1, r2
+video_close:
+    call video_release_frame
+    set r1, C_QUEUED_SAMPLE
+    call com_drop
+    store [M_QUEUED], 0
+    set r1, M_STAGING
+    call com_drop
+    set r1, M_STAGING + 24
+    call com_drop
+    set r1, C_MF_READER
+    call com_drop
+    store [M_IS_VIDEO], 0
+    store [M_PLAYING], 0
+    store [M_VID_EOF], 0
+    store [M_VID_IS_NV12], 0
+    ret
+
+// type_value(r0 = attribute GUID, r1 = getter in the vtable) -> r0 = value, 0 if absent   clobbers r1, r2
+type_value:
+    store [T_VALUE], 0
+    ptr r0, [r0]
+    store [ARG_MAIN + 8], r0
+    ptr r0, [T_VALUE]
+    store [ARG_MAIN + 16], r0
+    load r0, [T_TYPE]
+    call com_invoke
+    cmp r0, 0
+    jl tv_absent
+    load r0, [T_VALUE]
+    ret
+tv_absent:
+    set r0, 0
+    ret
+const GET_UINT32 = 0x38
+const GET_UINT64 = 0x40
+
+// video_refresh_format() -> size, stride, colours and frame rate of the frames to come in M_FMT_*;
+// r0 = 1 ok, 0 fail                                                 clobbers r1, r2
+video_refresh_format:
     push r3
     push r4
     push r5
-    push r6
-    push r7
-
-    load r0, [C_MF_READER]
-    cmp r0, 0
-    je vsf_none
-
-    call qpc_now
-    push r0                        // [sp+0] = step start QPC
-
-    // Unlock previous zero-copy sample before requesting next GPU surface!
-    call video_unlock_cur_frame
-
-    set r6, 0                      // retry counter (max 12 null/format-change samples)
-vsf_try:
-    cmp r6, 12
-    jge vsf_none_pop
-    inc r6
-
-    set r0, 0
-    store [C_TMP0], r0             // actualStreamIndex
-    store [C_TMP1], r0             // dwStreamFlags
-    store [C_TMP2], r0             // llTimestamp (100ns)
-    store [C_TMP3], r0             // ppSample
-
-    // IMFSourceReader::ReadSample (vtable +0x48)
-    set r0, 0xFFFFFFFC             // MF_SOURCE_READER_FIRST_VIDEO_STREAM
-    store [ARG_MAIN + 8], r0
-    set r0, 0                      // dwControlFlags
+    store [T_TYPE], 0
+    store [ARG_MAIN + 8], MF_FIRST_VIDEO
+    ptr r0, [T_TYPE]
     store [ARG_MAIN + 16], r0
+    load r0, [C_MF_READER]
+    set r1, 0x30               // GetCurrentMediaType
+    call com_invoke
+    cmp r0, 0
+    jl vrt_fail
+    set r0, GUID_MF_MT_FSIZE
+    set r1, GET_UINT64
+    call type_value
+    mov r4, r0
+    and r4, 0xFFFFFFFF         // r4 = height
+    shr r0, 32
+    mov r3, r0                 // r3 = width
+
+    set r0, GUID_MF_MT_STRIDE  // signed: negative = bottom-up
+    set r1, GET_UINT32
+    call type_value
+    shl r0, 32
+    sar r0, 32
+    cmp r0, 0
+    jne vrt_stride
+    mov r0, r3                 // default: rows without gaps
+    load r1, [M_VID_IS_NV12]
+    cmp r1, 1
+    je vrt_stride
+    shl r0, 2
+vrt_stride:
+    store [M_FMT_STRIDE], r0
+
+    // Codecs work in blocks of 16 rows; the display aperture says which part is the picture.
+    // IMFAttributes::GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, &T_AREA, 16, NULL) (vtable +0x78)
+    ptr r0, [GUID_MF_MT_APERTURE]
+    store [ARG_MAIN + 8], r0
+    ptr r0, [T_AREA]
+    store [ARG_MAIN + 16], r0
+    store [ARG_MAIN + 24], 16
+    store [ARG_MAIN + 32], 0
+    load r0, [T_TYPE]
+    set r1, 0x78
+    call com_invoke
+    cmp r0, 0
+    jl vrt_size
+    load r0, [T_AREA]          // {x offset, y offset, width, height}
+    cmp r0, 0
+    jne vrt_size
+    loadd r0, [T_AREA + 8]
+    dec r0
+    cmp r0, r3
+    jae vrt_size
+    loadd r1, [T_AREA + 12]
+    dec r1
+    cmp r1, r4
+    jae vrt_size
+    lea r3, r0 + 1
+    lea r4, r1 + 1
+vrt_size:
+    call media_dims_ok
+    cmp r0, 0
+    je vrt_fail
+    store [M_FMT_W], r3
+    store [M_FMT_H], r4
+
+    set r0, GUID_MF_MT_MATRIX  // 1 = BT.709, 2 = BT.601, 0 = the file does not say
+    set r1, GET_UINT32
+    call type_value
+    set r5, 0
+    cmp r0, 2
+    je vrt_601
+    cmp r0, 0
+    jne vrt_range
+    cmp r4, 576                // unlabelled: SD video is BT.601, everything larger BT.709
+    jg vrt_range
+    cmp r3, 1024
+    jg vrt_range
+vrt_601:
+    set r5, 1
+vrt_range:
+    set r0, GUID_MF_MT_RANGE   // 1 = luma uses all of 0..255
+    set r1, GET_UINT32
+    call type_value
+    cmp r0, 1
+    jne vrt_colour
+    add r5, 2
+vrt_colour:
+    store [M_FMT_YUV], r5
+
+    set r0, GUID_MF_MT_FRATE   // frames per second as numerator << 32 | denominator
+    set r1, GET_UINT64
+    call type_value
+    mov r1, r0
+    and r1, 0xFFFFFFFF
+    je vrt_ok
+    shr r0, 32
+    je vrt_ok
+    mov r2, r0
+    load r0, [S_QPC_FREQ]
+    mul r0, r1
+    udiv r0, r2
+    store [M_VID_INT_QPC], r0
+vrt_ok:
+    set r5, 1
+    jmp vrt_done
+vrt_fail:
+    set r5, 0
+vrt_done:
+    set r1, T_TYPE
+    call com_drop
+    mov r0, r5
+    pop r5
+    pop r4
+    pop r3
+    ret
+
+// video_next_sample() -> r0 = IMFSample* of the next frame (0 = end of the video or error)
+//                                                                   clobbers r1, r2
+video_next_sample:
+    push r3
+    set r3, 64                 // gaps and format changes arrive without a picture
+vns_try:
+    dec r3
+    js vns_end
+    store [C_TMP0], 0          // stream index
+    store [C_TMP1], 0          // flags
+    store [C_TMP2], 0          // time stamp
+    store [C_TMP3], 0          // sample
+    store [ARG_MAIN + 8], MF_FIRST_VIDEO
+    store [ARG_MAIN + 16], 0
     ptr r0, [C_TMP0]
     store [ARG_MAIN + 24], r0
     ptr r0, [C_TMP1]
@@ -1646,211 +1131,560 @@ vsf_try:
     ptr r0, [C_TMP3]
     store [ARG_MAIN + 48], r0
     load r0, [C_MF_READER]
-    set r1, 0x48
+    set r1, 0x48               // IMFSourceReader::ReadSample
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne vsf_none_pop
-
-    loadd r1, [C_TMP1]
-    // Check MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED (0x10) — update hardware stride/dimensions!
-    mov r2, r1
-    and r2, 0x10
-    cmp r2, 0
-    je vsf_chk_eof
-    call video_refresh_media_type
-
-vsf_chk_eof:
-    // Check EOF flag (MF_SOURCE_READERF_ENDOFSTREAM = 2)
-    mov r2, r1
-    and r2, 2
-    cmp r2, 0
-    je vsf_not_eof
+    jl vns_end
+    loadd r0, [C_TMP1]
+    and r0, 0x30               // NATIVE (0x10) or CURRENT (0x20) MEDIATYPECHANGED
+    je vns_flags
+    call video_refresh_format
+    cmp r0, 0
+    je vns_end
+vns_flags:
+    loadd r0, [C_TMP1]
+    and r0, 0x3                // ERROR | ENDOFSTREAM
+    jne vns_end
     load r0, [C_TMP3]
-    call com_release
-    set r0, 1
-    store [M_VID_EOF], r0
-    jmp vsf_none_pop
-
-vsf_not_eof:
-    load r5, [C_TMP3]              // r5 = IMFSample*
-    cmp r5, 0
-    je vsf_try
-
-    // Update PTS in milliseconds
-    load r0, [C_TMP2]
     cmp r0, 0
-    jl vsf_pts_zero
-    set r1, 10000
-    udiv r0, r1
-    store [M_VID_PTS_MS], r0
-    jmp vsf_pts_ok
-vsf_pts_zero:
+    je vns_try
+    load r1, [C_TMP2]
+    set r2, 0
+    cmp r1, r2
+    cmovl r1, r2
+    store [M_QUEUED_PTS], r1
+    pop r3
+    ret
+vns_end:
+    set r1, C_TMP3
+    call com_drop
     set r0, 0
-    store [M_VID_PTS_MS], r0
-vsf_pts_ok:
+    pop r3
+    ret
 
-    // IMFSample::ConvertToContiguousBuffer (vtable +0x148)
-    set r0, 0
-    store [C_TMP4], r0
+// video_start_copy(r5 = IMFSample*) -> r0 = staging texture (1 or 2) the GPU now copies the frame to,
+// 0 if the frame is not an NV12 texture                             clobbers r1, r2
+video_start_copy:
+    push r3
+    push r4
+    set r4, 0                  // r4 = result
+    store [C_TMP4], 0          // IMFMediaBuffer
+    store [C_TMP5], 0          // IMFDXGIBuffer
+    store [C_TMP6], 0          // ID3D11Texture2D of the decoder
+    store [C_TMP7], 0          // which slice of it
+    load r0, [C_D3D_CTX]
+    cmp r0, 0
+    je vsc_done
+    store [ARG_MAIN + 8], 0
     ptr r0, [C_TMP4]
-    store [ARG_MAIN + 8], r0
-    mov r0, r5
-    set r1, 0x148
-    call com_invoke
-    and r0, 0x80000000
-    cmp r0, 0
-    jne vsf_rel_sample_fail
-
-    load r4, [C_TMP4]              // r4 = IMFMediaBuffer*
-    // IMFMediaBuffer::Lock (vtable +0x18)
-    set r0, 0
-    store [C_TMP5], r0             // ppbBuffer
-    store [C_TMP7], r0             // pcbCurLen
-    ptr r0, [C_TMP5]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [C_TMP6]               // pcbMaxLen
     store [ARG_MAIN + 16], r0
-    ptr r0, [C_TMP7]               // pcbCurLen
-    store [ARG_MAIN + 24], r0
-    mov r0, r4
-    set r1, 0x18
+    mov r0, r5
+    set r1, 0x140              // IMFSample::GetBufferByIndex(0)
     call com_invoke
-    and r0, 0x80000000
     cmp r0, 0
-    jne vsf_rel_buf_fail
+    jl vsc_done
+    ptr r0, [IID_DXGI_BUFFER]
+    store [ARG_MAIN + 8], r0
+    ptr r0, [C_TMP5]
+    store [ARG_MAIN + 16], r0
+    load r0, [C_TMP4]
+    set r1, 0x00               // QueryInterface
+    call com_invoke
+    cmp r0, 0
+    jl vsc_done
+    ptr r0, [IID_D3D11_TEX2D]
+    store [ARG_MAIN + 8], r0
+    ptr r0, [C_TMP6]
+    store [ARG_MAIN + 16], r0
+    load r0, [C_TMP5]
+    set r1, 0x18               // IMFDXGIBuffer::GetResource
+    call com_invoke
+    cmp r0, 0
+    jl vsc_done
+    ptr r0, [C_TMP7]
+    store [ARG_MAIN + 8], r0
+    load r0, [C_TMP5]
+    set r1, 0x20               // IMFDXGIBuffer::GetSubresourceIndex
+    call com_invoke
+    cmp r0, 0
+    jl vsc_done
+    ptr r0, [STRUCT_TEXDESC]
+    store [ARG_MAIN + 8], r0
+    load r0, [C_TMP6]
+    set r1, 0x50               // ID3D11Texture2D::GetDesc
+    call com_invoke
+    loadd r0, [STRUCT_TEXDESC + 16]
+    cmp r0, 103                // DXGI_FORMAT_NV12
+    jne vsc_done
 
-    // --- ZERO-COPY NV12 FAST PATH (0 BYTES COPIED PER 4K FRAME!!) ---
+    set r3, M_STAGING          // r3 = the staging texture that is not on screen
+    load r0, [M_MAPPED]
+    cmp r0, 1
+    jne vsc_size
+    add r3, 24
+vsc_size:
+    load r0, [r3]
+    cmp r0, 0
+    je vsc_create
+    loadd r0, [STRUCT_TEXDESC + 0]
+    load r1, [r3 + 8]
+    cmp r0, r1
+    jne vsc_create
+    loadd r0, [STRUCT_TEXDESC + 4]
+    load r1, [r3 + 16]
+    cmp r0, r1
+    je vsc_copy
+vsc_create:
+    mov r1, r3
+    call com_drop
+    stored [STRUCT_TEXDESC + 8], 1       // mip levels
+    stored [STRUCT_TEXDESC + 12], 1      // slices
+    stored [STRUCT_TEXDESC + 20], 1      // samples
+    stored [STRUCT_TEXDESC + 24], 0
+    stored [STRUCT_TEXDESC + 28], 3      // D3D11_USAGE_STAGING
+    stored [STRUCT_TEXDESC + 32], 0
+    stored [STRUCT_TEXDESC + 36], 0x20000 // D3D11_CPU_ACCESS_READ
+    stored [STRUCT_TEXDESC + 40], 0
+    ptr r0, [STRUCT_TEXDESC]
+    store [ARG_MAIN + 8], r0
+    store [ARG_MAIN + 16], 0
+    ptr r0, [r3]
+    store [ARG_MAIN + 24], r0
+    load r0, [C_D3D_DEV]
+    set r1, 0x28               // ID3D11Device::CreateTexture2D
+    call com_invoke
+    cmp r0, 0
+    jl vsc_done
+    loadd r0, [STRUCT_TEXDESC + 0]
+    store [r3 + 8], r0
+    loadd r0, [STRUCT_TEXDESC + 4]
+    store [r3 + 16], r0
+vsc_copy:
+    load r0, [r3]              // CopySubresourceRegion(staging, 0, 0, 0, 0, decoder texture, slice, NULL)
+    store [ARG_MAIN + 8], r0
+    store [ARG_MAIN + 16], 0
+    store [ARG_MAIN + 24], 0
+    store [ARG_MAIN + 32], 0
+    store [ARG_MAIN + 40], 0
+    load r0, [C_TMP6]
+    store [ARG_MAIN + 48], r0
+    loadd r0, [C_TMP7]
+    store [ARG_MAIN + 56], r0
+    store [ARG_MAIN + 64], 0
+    load r0, [C_D3D_CTX]
+    set r1, 0x170
+    call com_invoke
+    load r0, [C_D3D_CTX]
+    set r1, 0x378              // Flush: start now, not when the frame is due
+    call com_invoke
+    mov r4, r3
+    sub r4, M_STAGING
+    udiv r4, 24
+    inc r4
+vsc_done:
+    set r1, C_TMP6
+    call com_drop
+    set r1, C_TMP5
+    call com_drop
+    set r1, C_TMP4
+    call com_drop
+    mov r0, r4
+    pop r4
+    pop r3
+    ret
+
+// video_rewind(): the next sample read will be the first one        clobbers r0, r1, r2
+video_rewind:
+    set r0, STRUCT_PROPVAR
+    set r1, 0
+    set r2, 24
+    fillb r0, r1, r2
+    storew [STRUCT_PROPVAR + 0], 20 // VT_I8
+    ptr r0, [GUID_ZERO]
+    store [ARG_MAIN + 8], r0
+    ptr r0, [STRUCT_PROPVAR]
+    store [ARG_MAIN + 16], r0
+    load r0, [C_MF_READER]
+    set r1, 0x40               // IMFSourceReader::SetCurrentPosition
+    jmp com_invoke
+
+// video_seek_start() -> rewinds the video and forgets the frame decoded ahead    clobbers r0, r1, r2
+video_seek_start:
+    load r0, [C_MF_READER]
+    cmp r0, 0
+    je vss_done
+    set r1, C_QUEUED_SAMPLE
+    call com_drop
+    store [M_QUEUED], 0
+    store [M_VID_EOF], 0
+    store [M_VID_PTS], 0
+    call video_rewind
+vss_done:
+    ret
+
+// video_queue_next(): gets the frame after the current one under way -> M_QUEUED    clobbers r0, r1, r2
+video_queue_next:
+    push r5
+    call video_next_sample
+    cmp r0, 0
+    jne vqn_have
+    load r0, [V_LOOP]          // looping: decode the first frame before it is needed
+    cmp r0, 0
+    je vqn_end
+    call video_rewind
+    call video_next_sample
+    cmp r0, 0
+    jne vqn_have
+vqn_end:
+    store [M_QUEUED], 4
+    pop r5
+    ret
+vqn_have:
+    mov r5, r0
     load r0, [M_VID_IS_NV12]
     cmp r0, 1
-    jne vsf_rgb32_copy
+    jne vqn_keep
+    call video_start_copy
+    cmp r0, 0
+    je vqn_keep
+    store [M_QUEUED], r0
+    mov r0, r5                 // the copy is queued: the decoder may have its texture back
+    call com_release
+    pop r5
+    ret
+vqn_keep:
+    store [C_QUEUED_SAMPLE], r5
+    store [M_QUEUED], 3
+    pop r5
+    ret
 
-    // Keep r5 (IMFSample) & r4 (IMFMediaBuffer) locked directly for viewport-only YUV->BGRA rendering!
-    store [C_CUR_SAMPLE], r5
-    store [C_CUR_BUF], r4
+// video_step_frame() -> makes the next frame the current one; r0 = 1 ok, 0 = end of the video or error
+video_step_frame:
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+    load r0, [C_MF_READER]
+    cmp r0, 0
+    je decode_fail
+    call qpc_now
+    push r0
+    load r0, [M_QUEUED]
+    cmp r0, 0
+    jne vsf_queued
+    call video_queue_next
+vsf_queued:
+    load r6, [M_QUEUED]        // r6 = where the frame is
+    store [M_QUEUED], 0
+    cmp r6, 3
+    je vsf_sample
+    ja vsf_end
 
-    load r1, [C_TMP5]              // Y plane ptr
-    load r7, [M_VID_STRIDE]
-    cmp r7, 0
-    jg vsf_nv_st_ok
-    neg r7
-    cmp r7, 0
-    jg vsf_nv_st_ok
-    load r7, [M_IMG_W]
-vsf_nv_st_ok:
-    // Derive exact hardware-aligned NV12 plane height from pcbCurLen:
-    // total_bytes = stride * plane_h * 3 / 2  =>  plane_h = (pcbCurLen * 2) / (stride * 3)
-    loadd r2, [C_TMP7]             // pcbCurLen
-    shl r2, 1
-    mov r3, r7
-    mul r3, 3
-    udiv r2, r3                    // plane_h
-    load r3, [M_IMG_H]
-    cmp r2, r3
-    jge vsf_nv_ph_ok
-    mov r2, r3
-vsf_nv_ph_ok:
-    mov r3, r7
-    mul r3, r2                     // uv_offset = stride * plane_h
-    add r3, r1                     // UV plane ptr
-
-    store [M_NV12_Y_PTR], r1
-    store [M_NV12_UV_PTR], r3
-    store [M_NV12_STRIDE], r7
-    jmp vsf_finish_ok
-
-    // --- FALLBACK RGB32 PATH (SSE2 vcopy4) ---
-vsf_rgb32_copy:
-    load r0, [M_PIXELS]
-    load r1, [C_TMP5]
-    load r2, [M_IMG_W]
-    shl r2, 2
-    load r3, [M_IMG_H]
-    load r7, [M_VID_STRIDE]
-    cmp r7, r2
-    jne vsf_row_copy
-
-    mov r7, r2
-    mul r7, r3
-    vcopy4 r0, r1, r7
-    jmp vsf_unlock
-
-vsf_row_copy:
-    cmp r7, 0
-    jl vsf_bottom_up
-    set r6, 0
-vsf_td_lp:
-    cmp r6, r3
-    jge vsf_unlock
-    vcopy4 r0, r1, r2
-    add r0, r2
-    add r1, r7
-    inc r6
-    jmp vsf_td_lp
-
-vsf_bottom_up:
-    neg r7
-    mov r6, r3
-    dec r6
-    mul r6, r2
-    add r0, r6
-    set r6, 0
-vsf_bu_lp:
-    cmp r6, r3
-    jge vsf_unlock
-    vcopy4 r0, r1, r2
-    sub r0, r2
-    add r1, r7
-    inc r6
-    jmp vsf_bu_lp
-
-vsf_unlock:
-    mov r0, r4
-    set r1, 0x20                   // Unlock
+    // --- Staging texture: ID3D11DeviceContext::Map(texture, 0, READ, 0, &STRUCT_MAPPED) ---
+    mov r7, r6
+    dec r7
+    mul r7, 24
+    add r7, M_STAGING          // r7 = its record
+    load r0, [r7]
+    store [ARG_MAIN + 8], r0
+    store [ARG_MAIN + 16], 0
+    store [ARG_MAIN + 24], 1
+    store [ARG_MAIN + 32], 0
+    ptr r0, [STRUCT_MAPPED]
+    store [ARG_MAIN + 40], r0
+    load r0, [C_D3D_CTX]
+    set r1, 0x70
     call com_invoke
-    mov r0, r4
-    call com_release
-    mov r0, r5
-    call com_release
+    cmp r0, 0
+    jl vsf_end                 // graphics driver restarted: the old frame stays
+    call video_release_frame
+    store [M_MAPPED], r6
+    load r1, [STRUCT_MAPPED + 0]
+    loadd r2, [STRUCT_MAPPED + 8]
+    store [M_NV12_Y_PTR], r1
+    store [M_NV12_STRIDE], r2
+    load r4, [r7 + 16]
+    mul r2, r4
+    add r2, r1
+    store [M_NV12_UV_PTR], r2  // chroma follows the full height of the texture
+    load r3, [r7 + 8]
+    load r0, [M_FMT_W]
+    cmp r3, r0
+    cmovg r3, r0
+    load r0, [M_FMT_H]
+    cmp r4, r0
+    cmovg r4, r0
+    jmp vsf_show
 
-vsf_finish_ok:
-    pop r1                         // step start QPC
+    // --- Sample in system memory: IMFSample::ConvertToContiguousBuffer, IMFMediaBuffer::Lock ---
+vsf_sample:
+    store [C_TMP4], 0          // buffer
+    store [C_TMP5], 0          // its address
+    store [C_TMP7], 0          // its length
+    ptr r0, [C_TMP4]
+    store [ARG_MAIN + 8], r0
+    load r0, [C_QUEUED_SAMPLE]
+    set r1, 0x148
+    call com_invoke
+    cmp r0, 0
+    jl vsf_drop
+    ptr r0, [C_TMP5]
+    store [ARG_MAIN + 8], r0
+    ptr r0, [C_TMP6]
+    store [ARG_MAIN + 16], r0
+    ptr r0, [C_TMP7]
+    store [ARG_MAIN + 24], r0
+    load r0, [C_TMP4]
+    set r1, 0x18
+    call com_invoke
+    cmp r0, 0
+    jl vsf_drop
+    load r3, [M_FMT_W]
+    load r4, [M_FMT_H]
+    load r7, [M_FMT_STRIDE]
+    loadd r5, [C_TMP7]         // r5 = bytes in the buffer
+    load r0, [M_VID_IS_NV12]
+    cmp r0, 1
+    jne vsf_rgb32
+
+    // NV12: stride * rows * 3 / 2 bytes, where the rows may exceed the picture
+    lea r0, r3 + 1             // chroma comes in pairs
+    and r0, -2
+    cmp r7, r0
+    jl vsf_unlock
+    shl r5, 1
+    mov r0, r7
+    mul r0, 3
+    udiv r5, r0
+    and r5, -2                 // r5 = rows of the luma plane
+    cmp r4, r5
+    cmovg r4, r5               // never read past what was delivered
+    cmp r4, 0
+    je vsf_unlock
+    call video_release_frame
+    load r0, [C_QUEUED_SAMPLE] // the picture is shown right from the locked buffer
+    store [C_QUEUED_SAMPLE], 0
+    store [C_CUR_SAMPLE], r0
+    load r0, [C_TMP4]
+    store [C_CUR_BUF], r0
+    load r1, [C_TMP5]
+    store [M_NV12_Y_PTR], r1
+    store [M_NV12_STRIDE], r7
+    mul r5, r7
+    add r5, r1
+    store [M_NV12_UV_PTR], r5
+    jmp vsf_show
+
+vsf_rgb32:                     // copied to M_PIXELS top-down
+    mov r6, r3
+    shl r6, 2                  // r6 = bytes per row
+    mov r0, r7
+    cmp r0, 0
+    jge vsf_pitch
+    neg r0
+vsf_pitch:
+    mov r1, r4
+    dec r1
+    mul r0, r1
+    add r0, r6
+    cmp r0, r5
+    ja vsf_unlock              // shorter than its format promises
+    call media_alloc
+    cmp r0, 0
+    je vsf_unlock
+    load r1, [C_TMP5]
+    mov r5, r4
+    cmp r7, 0
+    jge vsf_row
+    neg r7                     // bottom-up: the last row comes first
+    mov r2, r5
+    dec r2
+    mul r2, r6
+    add r0, r2
+    neg r6
+vsf_row:
+    mov r2, r3
+    shl r2, 2
+    vcopy4 r0, r1, r2
+    add r0, r6
+    add r1, r7
+    dec r5
+    jne vsf_row
+    call vsf_give_back
+
+vsf_show:                      // r3 = width, r4 = height of the new current frame
+    load r0, [M_FMT_YUV]
+    store [M_YUV_SET], r0
+    load r0, [M_IMG_W]
+    load r1, [M_IMG_H]
+    store [M_IMG_W], r3
+    store [M_IMG_H], r4
+    sub r0, r3
+    sub r1, r4
+    or r0, r1
+    je vsf_shown
+    load r0, [V_AUTO_FIT]      // the size changed
+    cmp r0, 1
+    jne vsf_shown
+    call view_fit_window
+vsf_shown:
+    load r0, [M_QUEUED_PTS]
+    store [M_VID_PTS], r0
+    load r0, [M_VID_FRAMES]
+    inc r0
+    store [M_VID_FRAMES], r0
+    call video_queue_next      // and on with the one after it
+    pop r1
     call qpc_now
     sub r0, r1
     call qpc_to_us
     store [M_VID_DECODE_US], r0
-
-    load r0, [M_VID_FRAMES]
-    inc r0
-    store [M_VID_FRAMES], r0
     set r0, 1
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
+    jmp decode_ret
 
-vsf_rel_buf_fail:
-    mov r0, r4
-    call com_release
-vsf_rel_sample_fail:
-    mov r0, r5
-    call com_release
-vsf_none_pop:
+vsf_unlock:
+    call vsf_give_back
+    jmp vsf_end
+vsf_drop:
+    set r1, C_TMP4
+    call com_drop
+    set r1, C_QUEUED_SAMPLE
+    call com_drop
+vsf_end:
+    store [M_VID_EOF], 1
     pop r0
-vsf_none:
-    set r0, 0
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
-    ret
+    jmp decode_fail
+vsf_give_back:                 // unlocks and releases the buffer, releases its sample
+    load r0, [C_TMP4]
+    set r1, 0x20
+    call com_invoke
+    set r1, C_TMP4
+    call com_drop
+    set r1, C_QUEUED_SAMPLE
+    jmp com_drop
 
-// decode_video_mf(PATH_ANSI) -> Path A: D3D11 GPU Hardware NV12 Zero-Copy; Path B: RGB32 fallback
+// attr_set_one(r0 = attribute GUID): IMFAttributes::SetUINT32(guid, 1) on C_TMP0    clobbers r0, r1, r2
+attr_set_one:
+    ptr r0, [r0]
+    store [ARG_MAIN + 8], r0
+    store [ARG_MAIN + 16], 1
+    load r0, [C_TMP0]
+    set r1, 0xA8
+    jmp com_invoke
+
+// type_set_guid(r0 = attribute GUID, r1 = value GUID): IMFAttributes::SetGUID on C_TMP1
+//                                                                   clobbers r0, r1, r2
+type_set_guid:
+    ptr r0, [r0]
+    store [ARG_MAIN + 8], r0
+    ptr r1, [r1]
+    store [ARG_MAIN + 16], r1
+    load r0, [C_TMP1]
+    set r1, 0xC0
+    jmp com_invoke
+
+// mf_open(PATH_WIDE, r5 = 1: NV12 as the GPU decodes it, 0: RGB32 from the video processor)
+//   -> r0 = 1 once the first frame is there, -1 = this is no media file  clobbers r1, r2, r4, r7
+mf_open:
+    set r4, 0                  // r4 = 1 once the reader delivers the wanted format
+    store [C_TMP0], 0          // reader attributes
+    store [C_TMP1], 0          // wanted media type
+    ptr r0, [C_TMP0]
+    set r1, 3
+    load r7, [FP_MFCREATEATTR]
+    callwin r7
+    and r0, 0x80000000
+    jne mfo_release
+    set r0, GUID_MF_HW_XFORM
+    call attr_set_one
+    cmp r5, 0
+    je mfo_rgb32
+    set r0, GUID_MF_LOW_LAT
+    call attr_set_one
+    load r0, [C_DXGI_MAN]
+    cmp r0, 0
+    je mfo_reader
+    store [ARG_MAIN + 16], r0
+    ptr r0, [GUID_MF_D3D_MAN]
+    store [ARG_MAIN + 8], r0
+    load r0, [C_TMP0]
+    set r1, 0xD8               // SetUnknown
+    call com_invoke
+    jmp mfo_reader
+mfo_rgb32:
+    set r0, GUID_MF_SR_VIDPROC
+    call attr_set_one
+mfo_reader:
+    ptr r0, [PATH_WIDE]
+    load r1, [C_TMP0]
+    ptr r2, [C_MF_READER]
+    load r7, [FP_MFCREATESR]
+    callwin r7
+    and r0, 0xFFFFFFFF
+    cmp r0, 0xC00D36C4         // MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+    je mfo_unknown
+    and r0, 0x80000000
+    jne mfo_release
+
+    // Only the pictures: an audio track that nobody reads would pile up inside the reader
+    store [ARG_MAIN + 8], MF_ALL_STREAMS
+    store [ARG_MAIN + 16], 0
+    load r0, [C_MF_READER]
+    set r1, 0x20               // SetStreamSelection
+    call com_invoke
+    store [ARG_MAIN + 8], MF_FIRST_VIDEO
+    store [ARG_MAIN + 16], 1
+    load r0, [C_MF_READER]
+    set r1, 0x20
+    call com_invoke
+
+    ptr r0, [C_TMP1]
+    load r7, [FP_MFCREATETYPE]
+    callwin r7
+    and r0, 0x80000000
+    jne mfo_release
+    set r0, GUID_MF_MT_MAJOR
+    set r1, GUID_MF_TYPE_VIDEO
+    call type_set_guid
+    set r0, GUID_MF_MT_SUBTYPE
+    set r1, GUID_MF_FMT_NV12
+    cmp r5, 0
+    jne mfo_subtype
+    set r1, GUID_MF_FMT_RGB32
+mfo_subtype:
+    call type_set_guid
+    store [ARG_MAIN + 8], MF_FIRST_VIDEO
+    store [ARG_MAIN + 16], 0
+    load r0, [C_TMP1]
+    store [ARG_MAIN + 24], r0
+    load r0, [C_MF_READER]
+    set r1, 0x38               // SetCurrentMediaType
+    call com_invoke
+    cmp r0, 0
+    jl mfo_release
+    set r4, 1
+mfo_release:
+    set r1, C_TMP1
+    call com_drop
+    set r1, C_TMP0
+    call com_drop
+    mov r0, r4
+    cmp r0, 0
+    jle mfo_done
+    store [M_VID_IS_NV12], r5
+    call video_refresh_format
+    cmp r0, 0
+    je mfo_done
+    jmp video_step_frame
+mfo_done:
+    ret
+mfo_unknown:
+    set r4, -1
+    jmp mfo_release
+
+// decode_video_mf(PATH_WIDE) -> opens a video and decodes its first frame; r0 = 1 ok, 0 fail
 decode_video_mf:
     push r2
     push r3
@@ -1858,390 +1692,276 @@ decode_video_mf:
     push r5
     push r6
     push r7
-
     call video_close
     call mf_ensure_init
     cmp r0, 0
-    je dmf_fail
-
-    set r0, PATH_ANSI
-    set r1, PATH_WIDE
-    call ansi_to_wide
-
-    // Default framerate 30/1 before querying
-    set r0, 30
-    store [M_VID_FPS_NUM], r0
-    set r0, 1
-    store [M_VID_FPS_DEN], r0
+    je decode_fail
     load r0, [S_QPC_FREQ]
-    set r1, 30
-    udiv r0, r1
-    store [M_VID_INT_QPC], r0
-
-    // --- PATH A: GPU Hardware Transforms + D3D11 DXGI Manager + Native NV12 Zero-Copy ---
-    set r0, 0
-    store [C_TMP0], r0
-    store [C_TMP1], r0
-
-    ptr r0, [C_TMP0]
-    set r1, 3
-    load r7, [FP_MFCREATEATTR]
-    callwin r7
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_try_rgb32
-
-    // MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = 1
-    ptr r0, [GUID_MF_HW_XFORM]
-    store [ARG_MAIN + 8], r0
-    set r0, 1
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP0]
-    set r1, 0xA8
-    call com_invoke
-
-    // MF_LOW_LATENCY = 1
-    ptr r0, [GUID_MF_LOW_LAT]
-    store [ARG_MAIN + 8], r0
-    set r0, 1
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP0]
-    set r1, 0xA8
-    call com_invoke
-
-    // Attach D3D11 DXGI Device Manager if available (IMFAttributes::SetUnknown vtable +0xD8)!
-    load r2, [C_DXGI_MAN]
-    cmp r2, 0
-    je dmf_a_open
-    ptr r0, [GUID_MF_D3D_MAN]
-    store [ARG_MAIN + 8], r0
-    store [ARG_MAIN + 16], r2
-    load r0, [C_TMP0]
-    set r1, 0xD8
-    call com_invoke
-
-dmf_a_open:
-    ptr r0, [PATH_WIDE]
-    load r1, [C_TMP0]
-    ptr r2, [C_MF_READER]
-    load r7, [FP_MFCREATESR]
-    callwin r7
-    push r0
-    load r0, [C_TMP0]
-    call com_release
-    set r0, 0
-    store [C_TMP0], r0
-    pop r0
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_try_rgb32
-
-    // Request native MFVideoFormat_NV12 (ZERO CPU RGB32 conversion!)
-    ptr r0, [C_TMP1]
-    load r7, [FP_MFCREATETYPE]
-    callwin r7
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_a_fail
-
-    ptr r0, [GUID_MF_MT_MAJOR]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [GUID_MF_TYPE_VIDEO]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP1]
-    set r1, 0xC0
-    call com_invoke
-
-    ptr r0, [GUID_MF_MT_SUBTYPE]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [GUID_MF_FMT_NV12]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP1]
-    set r1, 0xC0
-    call com_invoke
-
-    set r0, 0xFFFFFFFC
-    store [ARG_MAIN + 8], r0
-    set r0, 0
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP1]
-    store [ARG_MAIN + 24], r0
-    load r0, [C_MF_READER]
-    set r1, 0x38                   // SetCurrentMediaType
-    call com_invoke
-    push r0
-    load r0, [C_TMP1]
-    call com_release
-    set r0, 0
-    store [C_TMP1], r0
-    pop r0
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_a_fail
-
-    set r0, 1
-    store [M_VID_IS_NV12], r0
-    call video_refresh_media_type
-    cmp r0, 0
-    je dmf_a_fail
-
-    set r0, 0
-    store [M_VID_FRAMES], r0
-    store [M_VID_PTS_MS], r0
-    store [M_VID_EOF], r0
-    set r0, 1
-    store [M_IS_VIDEO], r0
-    store [M_PLAYING], r0
-    set r0, TAG_MF_NV12
-    store [M_DEC_TAG], r0
-
-    call video_step_frame
+    udiv r0, 30
+    store [M_VID_INT_QPC], r0  // until the file says better
+    store [M_VID_FRAMES], 0
+    set r5, 1
+    set r6, TAG_MF_NV12
+    call mf_open
     cmp r0, 1
     je dmf_ready
-
-dmf_a_fail:
+    mov r3, r0
     call video_close
-
-    // --- PATH B: Universal Fallback (Video Processing + RGB32) ---
-dmf_try_rgb32:
-    set r0, 0
-    store [C_TMP0], r0
-    store [C_TMP1], r0
-    store [M_VID_IS_NV12], r0
-
-    ptr r0, [C_TMP0]
-    set r1, 2
-    load r7, [FP_MFCREATEATTR]
-    callwin r7
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_fail
-
-    ptr r0, [GUID_MF_SR_VIDPROC]
-    store [ARG_MAIN + 8], r0
-    set r0, 1
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP0]
-    set r1, 0xA8
-    call com_invoke
-
-    ptr r0, [GUID_MF_HW_XFORM]
-    store [ARG_MAIN + 8], r0
-    set r0, 1
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP0]
-    set r1, 0xA8
-    call com_invoke
-
-    ptr r0, [PATH_WIDE]
-    load r1, [C_TMP0]
-    ptr r2, [C_MF_READER]
-    load r7, [FP_MFCREATESR]
-    callwin r7
-    push r0
-    load r0, [C_TMP0]
-    call com_release
-    set r0, 0
-    store [C_TMP0], r0
-    pop r0
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_fail
-
-    ptr r0, [C_TMP1]
-    load r7, [FP_MFCREATETYPE]
-    callwin r7
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_close_fail
-
-    ptr r0, [GUID_MF_MT_MAJOR]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [GUID_MF_TYPE_VIDEO]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP1]
-    set r1, 0xC0
-    call com_invoke
-
-    ptr r0, [GUID_MF_MT_SUBTYPE]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [GUID_MF_FMT_RGB32]
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP1]
-    set r1, 0xC0
-    call com_invoke
-
-    set r0, 0xFFFFFFFC
-    store [ARG_MAIN + 8], r0
-    set r0, 0
-    store [ARG_MAIN + 16], r0
-    load r0, [C_TMP1]
-    store [ARG_MAIN + 24], r0
-    load r0, [C_MF_READER]
-    set r1, 0x38
-    call com_invoke
-    push r0
-    load r0, [C_TMP1]
-    call com_release
-    set r0, 0
-    store [C_TMP1], r0
-    pop r0
-    and r0, 0x80000000
-    cmp r0, 0
-    jne dmf_close_fail
-
-    call video_refresh_media_type
-    cmp r0, 0
-    je dmf_close_fail
-
-    load r0, [M_IMG_W]
-    load r1, [M_IMG_H]
-    mul r0, r1
-    shl r0, 2
-    call ensure_media_pixels
-    cmp r0, 0
-    je dmf_close_fail
-
-    set r0, 0
-    store [M_VID_FRAMES], r0
-    store [M_VID_PTS_MS], r0
-    store [M_VID_EOF], r0
-    set r0, 1
-    store [M_IS_VIDEO], r0
-    store [M_PLAYING], r0
-    set r0, TAG_MF
-    store [M_DEC_TAG], r0
-
-    call video_step_frame
-    cmp r0, 0
-    je dmf_close_fail
-
+    cmp r3, 0
+    jl decode_fail             // no media file: asking again only costs time, and Windows 2 handles
+    set r5, 0
+    set r6, TAG_MF
+    call mf_open
+    cmp r0, 1
+    je dmf_ready
+    call video_close
+    jmp decode_fail
 dmf_ready:
+    call timer_init
+    load r0, [M_VID_INT_QPC]
+    store [S_FRAME_AVG], r0    // the HUD starts with the nominal rate
+    store [M_IS_VIDEO], 1
+    store [M_PLAYING], 1
     call qpc_now
-    load r1, [M_VID_INT_QPC]
-    add r0, r1
     store [M_VID_NEXT_QPC], r0
+    call video_schedule
+    mov r0, r6
+    jmp decode_tagged
 
-    set r0, 1
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    pop r2
+// video_schedule(): M_VID_NEXT_QPC moves on by the time the current frame is to be shown: the
+// distance of the two time stamps, or the nominal interval if they do not tell    clobbers r0, r1, r2
+video_schedule:
+    load r2, [M_VID_INT_QPC]
+    load r0, [M_QUEUED]
+    dec r0
+    cmp r0, 3
+    jae vsd_set                // nothing queued
+    load r0, [M_QUEUED_PTS]
+    load r1, [M_VID_PTS]
+    sub r0, r1                 // 100 ns units
+    cmp r0, 0
+    jle vsd_set                // looped back to the start
+    cmp r0, 20000000
+    jg vsd_set                 // over 2 s: a gap in the recording, not a frame
+    load r1, [S_QPC_FREQ]
+    mul r0, r1
+    udiv r0, 10000000
+    mov r2, r0
+vsd_set:                       // r2 = ticks
+    load r1, [M_VID_NEXT_QPC]
+    add r1, r2
+    call qpc_now
+    sub r0, r1
+    shr r2, 1
+    cmp r0, r2                 // more than half a frame late already: start counting afresh from now
+    jl vsd_store
+    add r1, r0
+vsd_store:
+    store [M_VID_NEXT_QPC], r1
     ret
 
-dmf_close_fail:
-    call video_close
-dmf_fail:
+// ============================================================================
+// UNIFIED MEDIA LOADER (Magic-Byte Fast Path -> WIC -> Media Foundation)
+// ============================================================================
+
+// is_video_extension(PATH_WIDE) -> r0 = 1 if known video ext (.mp4/.mkv/.mov/.avi/.wmv/.m4v/.webm/.mpg)
+is_video_extension:
+    push r1
+    push r2
+    push r3
+    set r0, PATH_WIDE
+    set r1, 0
+ive_scan:
+    loadw r2, [r0]
+    add r0, 2
+    cmp r2, 0
+    je ive_found
+    cmp r2, '.'
+    jne ive_scan
+    mov r1, r0                 // r1 = what follows the last dot so far
+    jmp ive_scan
+ive_found:
+    cmp r1, 0
+    je ive_no
+    set r3, 0                  // r3 = the extension, one lowercase letter per byte
+ive_pack:
+    loadw r2, [r1]
+    add r1, 2
+    cmp r2, 0
+    je ive_match
+    cmp r2, 127
+    ja ive_no
+    cmp r3, 0xFFFFFF
+    ja ive_no                  // longer than 4 letters
+    or r2, 0x20
+    shl r3, 8
+    or r3, r2
+    jmp ive_pack
+ive_match:
+    cmp r3, 0x6D7034           // "mp4"
+    je ive_yes
+    cmp r3, 0x6D6F76           // "mov"
+    je ive_yes
+    cmp r3, 0x6D6B76           // "mkv"
+    je ive_yes
+    cmp r3, 0x617669           // "avi"
+    je ive_yes
+    cmp r3, 0x776D76           // "wmv"
+    je ive_yes
+    cmp r3, 0x6D3476           // "m4v"
+    je ive_yes
+    cmp r3, 0x6D7067           // "mpg"
+    je ive_yes
+    cmp r3, 0x7765626D         // "webm"
+    je ive_yes
+ive_no:
     set r0, 0
-    pop r7
-    pop r6
-    pop r5
-    pop r4
+    jmp ive_ret
+ive_yes:
+    set r0, 1
+ive_ret:
     pop r3
     pop r2
+    pop r1
     ret
 
-// ============================================================================
-// UNIFIED MEDIA LOADER DISPATCHER (Magic-Byte Fast Path -> WIC -> Media Foundation)
-// ============================================================================
-// media_load_file(PATH_ANSI already filled) -> r0 = 1 ok, 0 fail (records S_DECODE_US!)
+// media_swap(): exchanges the media on screen with the saved one     clobbers r0, r1, r2
+media_swap:
+    set r0, 0
+ms_lp:
+    load r1, [r0 + MEDIA_STATE]
+    load r2, [r0 + MEDIA_SAVED]
+    store [r0 + MEDIA_STATE], r2
+    store [r0 + MEDIA_SAVED], r1
+    add r0, 8
+    cmp r0, MEDIA_STATE_LEN
+    jne ms_lp
+    ret
+
+// media_release(): frees everything the current media holds and empties its state   clobbers r0..r2
+media_release:
+    call video_close
+    load r0, [M_PIXELS]
+    call win_free
+    set r0, MEDIA_STATE
+    set r1, 0
+    set r2, MEDIA_STATE_LEN
+    fillb r0, r1, r2
+    ret
+
+// media_decode(PATH_WIDE) -> r0 = 1 if some decoder understood the file     clobbers r1, r2, r3, r5
+media_decode:
+    call is_video_extension
+    cmp r0, 1
+    je decode_video_mf
+    call open_media_file
+    cmp r0, -1
+    je md_ret0                 // not there or not readable: no decoder could do better
+    mov r5, r0                 // r5 = handle
+    store [FILE_HDR_BUF], 0
+    ptr r1, [FILE_HDR_BUF]
+    set r2, 16
+    set r3, 0
+    call read_at
+    set r3, 0                  // r3 = 1 once decoded
+    loadw r0, [FILE_HDR_BUF]
+    cmp r0, 0x4D42             // "BM"
+    je md_native
+    cmp r0, 0x3650             // "P6"
+    je md_native
+    loadd r0, [FILE_HDR_BUF]
+    cmp r0, 0x66696F71         // "qoif"
+    jne md_close
+md_native:
+    mov r0, r5
+    call read_open_file
+    cmp r0, 0
+    je md_close
+    push r0
+    loadw r2, [FILE_HDR_BUF]
+    cmp r2, 0x4D42
+    jne md_ppm
+    call decode_bmp_native
+    jmp md_native_done
+md_ppm:
+    cmp r2, 0x3650
+    jne md_qoi
+    call decode_ppm_native
+    jmp md_native_done
+md_qoi:
+    call decode_qoi_native
+md_native_done:
+    mov r3, r0
+    pop r0
+    call win_free
+md_close:
+    mov r0, r5
+    sys 5
+    mov r0, r3
+    cmp r0, 1
+    je md_ret
+    call decode_wic_path
+    cmp r0, 1
+    je md_ret
+    set r0, 0                  // a broken picture is no video either: do not load Media Foundation for it
+    loadd r1, [FILE_HDR_BUF]
+    cmp r1, 0x474E5089         // PNG
+    je md_ret
+    cmp r1, 0x38464947         // "GIF8"
+    je md_ret
+    cmp r1, 0x66696F71         // "qoif"
+    je md_ret
+    and r1, 0xFFFFFF
+    cmp r1, 0xFFD8FF           // JPEG
+    je md_ret
+    and r1, 0xFFFF
+    cmp r1, 0x4D42             // "BM"
+    je md_ret
+    cmp r1, 0x3650             // "P6"
+    je md_ret
+    jmp decode_video_mf
+md_ret0:
+    set r0, 0
+md_ret:
+    ret
+
+// media_load_file(PATH_ANSI) or media_load_path(PATH_WIDE) -> r0 = 1 ok (time in S_DECODE_US), 0 fail:
+// then the media shown before is untouched
 media_load_file:
+    call path_from_ansi
+media_load_path:
+    push r1
     push r2
     push r3
     push r4
-
-    call video_close
+    push r5
+    store [S_BUSY], 1
     call qpc_now
-    mov r4, r0                     // start QPC
-
-    // 1. If known video extension, go directly to Media Foundation hardware decoder!
-    call is_video_extension
-    cmp r0, 1
-    je mlf_try_video
-
-    // 2. Peek first 16 magic bytes -> pure Stone fast-path for BMP, PPM, QOI (0 COM overhead!)
-    call read_file_header
-    cmp r0, 4
-    jl mlf_try_wic
-
-    loadw r1, [FILE_HDR_BUF]
-    loadd r2, [FILE_HDR_BUF]
-
-    cmp r1, 0x4D42                 // "BM" -> Pure Stone BMP
-    je mlf_native_bmp
-    cmp r1, 0x3650                 // "P6" -> Pure Stone PPM
-    je mlf_native_ppm
-    set r3, 0x66696F71             // "qoif" -> Pure Stone QOI
-    cmp r2, r3
-    je mlf_native_qoi
-    jmp mlf_try_wic
-
-mlf_native_bmp:
-    call read_entire_file
-    cmp r0, 0
-    je mlf_try_wic
+    mov r4, r0                 // r4 = start
+    call media_swap            // the old media waits in MEDIA_SAVED, the new one starts from nothing
+    call media_decode
     push r0
-    call decode_bmp_native
-    mov r3, r0
-    pop r0
-    call win_free
-    cmp r3, 1
-    je mlf_ok
-    jmp mlf_try_wic
-
-mlf_native_ppm:
-    call read_entire_file
-    cmp r0, 0
-    je mlf_try_wic
-    push r0
-    call decode_ppm_native
-    mov r3, r0
-    pop r0
-    call win_free
-    cmp r3, 1
-    je mlf_ok
-    jmp mlf_try_wic
-
-mlf_native_qoi:
-    call read_entire_file
-    cmp r0, 0
-    je mlf_try_wic
-    push r0
-    call decode_qoi_native
-    mov r3, r0
-    pop r0
-    call win_free
-    cmp r3, 1
-    je mlf_ok
-    jmp mlf_try_wic
-
-mlf_try_wic:
-    call decode_wic
     cmp r0, 1
-    je mlf_ok
-
-mlf_try_video:
-    call decode_video_mf
-    cmp r0, 1
-    je mlf_ok
-
-    // Failed all decoders
-    set r0, 0
-    pop r4
-    pop r3
-    pop r2
-    ret
-
-mlf_ok:
+    jne mlp_old
     call qpc_now
     sub r0, r4
     call qpc_to_us
     store [S_DECODE_US], r0
-    set r0, 1
-    store [S_DIRTY], r0
+    call path_to_ansi          // the name for the HUD
+    call media_swap
+    call media_release         // the old media
+    call media_swap
+    jmp mlp_done
+mlp_old:
+    call media_release         // whatever the attempt left behind
+    call media_swap
+mlp_done:
+    store [S_DIRTY], 1
+    store [S_BUSY], 0
+    pop r0
+    pop r5
     pop r4
     pop r3
     pop r2
+    pop r1
     ret

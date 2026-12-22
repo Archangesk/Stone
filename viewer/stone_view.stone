@@ -6,23 +6,19 @@
 //   Mouse Wheel / +- : Smooth zoom toward cursor
 //   Left-Drag / Arr  : Smooth pan
 //   0                : Fit to window
-//   1                : 100% native 1:1 pixels (SSE2 zero-resample fast path)
+//   1                : 100% native 1:1 pixels (zero-resample fast path)
 //   Space            : Play / Pause video
 //   R                : Restart video from 0:00
-//   H                : Toggle translucent SSE2 telemetry HUD
+//   H                : Toggle translucent telemetry HUD
 //   Esc              : Quit
 //
 // CLI Modes:
 //   stone-view.exe [file]               : Open interactive native GUI window
-//   stone-view.exe --verify <file>      : Decode + SSE2 render benchmark & pixel checksum
+//   stone-view.exe --verify <file>      : Decode + render benchmark & pixel checksum
 //   stone-view.exe --smoke-window <file>: Live native Win32 window + BitBlt smoke test
 // ============================================================================
 subsystem gui
 org 0x8000
-
-const S_PENDING_LOAD  = 0x01A0
-const S_PENDING_OPEN  = 0x01A8
-const S_PENDING_SEEK0 = 0x01B0
 
 jmp main
 
@@ -47,228 +43,193 @@ data STR_SMK_DIB    = " DIB_BITS=0x"
 data STR_SMK_FRM    = " LIVE_FRAMES="
 data STR_TITLE_PRE  = "Stone-View - "
 data STR_TITLE_SEP  = " ["
-data STR_HEX_DIGITS = "0123456789ABCDEF"
+data STR_TITLE_END  = "]"
 
-// --- CLI Argument Parsing Helpers ---
+const MODE_GUI      = 0
+const MODE_VERIFY   = 1
+const MODE_SMOKE    = 2
+const PAN_KEY_STEP  = 64
 
-// skip_spaces_raw(r0 = raw_ptr) -> advances r0 past spaces/tabs
-skip_spaces_raw:
-    push r1
-ssr_lp:
-    peekb r1, r0
-    cmp r1, ' '
-    je ssr_inc
-    cmp r1, '\t'
-    je ssr_inc
-    pop r1
-    ret
-ssr_inc:
-    inc r0
-    jmp ssr_lp
+// --- Command Line (UTF-16, so any file name works) ---
 
-// next_cli_token(r0 = raw_ptr, r1 = dst_ram) -> copies next token (handles quotes), returns r0 = next raw_ptr, r2 = token len
+// next_cli_token(r0 = raw_ptr, r1 = dst_ram) -> copies the next word, quotes removed (at most
+// PATH_CHARS - 1 characters); returns r0 = raw_ptr behind it                       clobbers r1, r2, r3
 next_cli_token:
-    push r3
-    call skip_spaces_raw
-    set r2, 0
-    peekb r3, r0
+    push r4
+    set r2, 0                  // r2 = 1 inside quotes
+    lea r4, r1 + PATH_BYTES - 4
+nct_space:
+    peekw r3, r0
+    cmp r3, ' '
+    je nct_skip
+    cmp r3, '\t'
+    jne nct_char
+nct_skip:
+    add r0, 2
+    jmp nct_space
+nct_char:
+    peekw r3, r0
     cmp r3, 0
     je nct_end
+    add r0, 2
     cmp r3, '"'
-    jne nct_unq
-    // Quoted token
-    inc r0
-nct_q_lp:
-    peekb r3, r0
-    cmp r3, 0
-    je nct_end
-    cmp r3, '"'
-    je nct_q_done
-    cmp r2, 1000
-    jge nct_q_skip
-    storeb [r1], r3
-    inc r1
-    inc r2
-nct_q_skip:
-    inc r0
-    jmp nct_q_lp
-nct_q_done:
-    inc r0
-    jmp nct_end
-
-nct_unq:
-    peekb r3, r0
-    cmp r3, 0
-    je nct_end
+    je nct_quote
+    cmp r2, 0
+    jne nct_copy
     cmp r3, ' '
     je nct_end
     cmp r3, '\t'
     je nct_end
-    cmp r2, 1000
-    jge nct_u_skip
-    storeb [r1], r3
-    inc r1
-    inc r2
-nct_u_skip:
-    inc r0
-    jmp nct_unq
-
+nct_copy:
+    cmp r1, r4
+    jae nct_long
+    storew [r1], r3
+    add r1, 2
+    jmp nct_char
+nct_quote:
+    xor r2, 1
+    jmp nct_char
+nct_long:
+    storew [r1 - 2], '?'       // no file name contains this: too long a path fails, it never opens another file
+    jmp nct_char
 nct_end:
-    set r3, 0
-    storeb [r1], r3
-    pop r3
+    storew [r1], 0
+    pop r4
     ret
 
-// str_eq(r0 = s1_ram, r1 = s2_ram) -> r0 = 1 if equal, 0 else
-str_eq:
-    push r1
-    push r2
-    push r3
-seq_lp:
-    loadb r2, [r0]
+// wide_is(r0 = UTF-16 ram, r1 = ASCII ram) -> r0 = 1 if both spell the same      clobbers r1, r2, r3
+wide_is:
+    loadw r2, [r0]
     loadb r3, [r1]
+    add r0, 2
+    inc r1
     cmp r2, r3
-    jne seq_no
+    jne wi_no
     cmp r2, 0
-    je seq_yes
-    inc r0
-    inc r1
-    jmp seq_lp
-seq_yes:
+    jne wide_is
     set r0, 1
-    pop r3
-    pop r2
-    pop r1
     ret
-seq_no:
+wi_no:
     set r0, 0
-    pop r3
-    pop r2
-    pop r1
     ret
 
-// parse_cli() -> sets V_MODE (0=GUI, 1=--verify, 2=--smoke-window) and PATH_ANSI (empty if none)
+// parse_cli() -> V_MODE, and the file to open in PATH_WIDE (empty if none)          clobbers r0..r5
 parse_cli:
-    push r0
-    push r1
-    push r2
-    set r0, 0
-    store [V_MODE], r0
-    storeb [PATH_ANSI], r0
-
-    sys 6                          // GetCommandLineA -> raw ptr in r0
-    // Skip argv[0] (executable path)
-    set r1, CLI_TMP
-    call next_cli_token
-
-    // Read argv[1]
-    set r1, CLI_TMP
-    call next_cli_token
-    cmp r2, 0
-    je pcli_done
-
-    push r0                        // save remaining cmdline raw ptr
-    set r0, CLI_TMP
+    load r0, [FP_GETCMDLINE]
+    callwin r0
+    set r1, PATH_WIDE
+    call next_cli_token        // the program itself
+    set r1, PATH_WIDE
+    call next_cli_token        // an option or already the file
+    mov r4, r0
+    set r5, MODE_VERIFY
+    set r0, PATH_WIDE
     set r1, STR_VER_FLAG
-    call str_eq
+    call wide_is
     cmp r0, 1
-    je pcli_verify
-
-    set r0, CLI_TMP
+    je pcli_option
+    set r5, MODE_SMOKE
+    set r0, PATH_WIDE
     set r1, STR_SMK_FLAG
-    call str_eq
+    call wide_is
     cmp r0, 1
-    je pcli_smoke
-
-    // Otherwise argv[1] is directly the file path!
-    pop r0
-    set r0, CLI_TMP
-    set r1, PATH_ANSI
-    call str_copy
-    jmp pcli_done
-
-pcli_verify:
-    pop r0
-    set r1, 1
-    store [V_MODE], r1
-    set r1, PATH_ANSI
-    call next_cli_token
-    jmp pcli_done
-
-pcli_smoke:
-    pop r0
-    set r1, 2
-    store [V_MODE], r1
-    set r1, PATH_ANSI
-    call next_cli_token
-
-pcli_done:
-    pop r2
-    pop r1
-    pop r0
+    je pcli_option
+    store [V_MODE], MODE_GUI
     ret
+pcli_option:
+    store [V_MODE], r5
+    mov r0, r4
+    set r1, PATH_WIDE
+    jmp next_cli_token
 
-// update_window_title() -> sets native title bar with filename & decoder tag
+// --- Window Contents ---
+
+// update_window_title(PATH_WIDE): "Stone-View - name [decoder]"                  clobbers r0..r3, r7
 update_window_title:
-    push r0
-    push r1
-    push r2
-    load r0, [S_HWND]
-    cmp r0, 0
-    je uwt_done
-    load r0, [M_IMG_W]
-    cmp r0, 0
-    jle uwt_def
-
-    set r1, TITLE_BUF
     set r0, STR_TITLE_PRE
-    call buf_append_str
-    set r0, PATH_ANSI
-    call find_basename
-    call buf_append_str
+    set r1, TITLE_BUF
+    call wide_append
+    set r0, PATH_WIDE
+    call wide_basename
+    lea r3, r1 + 510           // 255 characters: the longest file name there is
+uwt_name:
+    loadw r2, [r0]
+    cmp r2, 0
+    je uwt_tag
+    storew [r1], r2
+    add r0, 2
+    add r1, 2
+    cmp r1, r3
+    jne uwt_name
+uwt_tag:
     set r0, STR_TITLE_SEP
-    call buf_append_str
+    call wide_append
     load r0, [M_DEC_TAG]
-    call buf_append_str
-    set r2, ']'
-    storeb [r1], r2
-    inc r1
-    set r2, 0
-    storeb [r1], r2
-
+    call wide_append
+    set r0, STR_TITLE_END
+    call wide_append
     load r0, [S_HWND]
     ptr r1, [TITLE_BUF]
     load r7, [FP_SETWINTEXT]
     callwin r7
-    jmp uwt_done
+    ret
 
-uwt_def:
-    load r0, [S_HWND]
-    ptr r1, [WND_DEF_TITLE]
-    load r7, [FP_SETWINTEXT]
-    callwin r7
-uwt_done:
-    pop r2
-    pop r1
-    pop r0
+// show_file(PATH_WIDE): opens the file and fits it to the window, or says that it cannot be opened
+// and keeps showing what was there                                               clobbers r0..r7
+show_file:
+    call media_load_path
+    cmp r0, 1
+    jne notice_open_failed
+    store [S_NOTICE], 0
+    call view_fit_window
+    jmp update_window_title
+
+// redraw(): brings the backbuffer up to date if anything changed                 clobbers r0..r3, r7
+redraw:
+    load r0, [S_BUSY]
+    cmp r0, 0
+    jne rd_done                // a file is being loaded: the last frame stays
+    load r0, [S_DIRTY]
+    cmp r0, 0
+    je rd_done
+    store [S_DIRTY], 0
+    load r0, [S_WIN_W]
+    load r1, [S_WIN_H]
+    call dib_ensure
+    jmp render_frame
+rd_done:
+    ret
+
+// pan_view(r4 = dx, r5 = dy): moves the picture by that many screen pixels       clobbers r4..r7
+pan_view:
+    shl r4, 16
+    shl r5, 16
+    load r6, [V_OX_FP]
+    load r7, [V_OY_FP]
+    add r6, r4
+    add r7, r5
+    store [V_OX_FP], r6
+    store [V_OY_FP], r7
+    store [V_AUTO_FIT], 0
+    store [S_DIRTY], 1
     ret
 
 // --- Native Win32 Window Procedure (Win64 Callback via cbwrap) ---
-// Strictly uses ARG_WND (never ARG_MAIN) and ZERO XMM registers!
+// May interrupt anything that waits inside Windows, so it strictly uses ARG_WND, never ARG_MAIN or C_TMP*.
 // Entry: r0 = hwnd, r1 = msg, r2 = wParam, r3 = lParam -> returns LRESULT in r0
 wnd_proc:
-    cmp r1, WM_ERASEBKGND
-    je wp_erase
     cmp r1, WM_PAINT
     je wp_paint
+    cmp r1, WM_MOUSEMOVE
+    je wp_mouse_move
+    cmp r1, WM_ERASEBKGND
+    je wp_erase
     cmp r1, WM_SIZE
     je wp_size
     cmp r1, WM_LBUTTONDOWN
     je wp_lbtn_down
     cmp r1, WM_LBUTTONUP
     je wp_lbtn_up
-    cmp r1, WM_MOUSEMOVE
-    je wp_mouse_move
     cmp r1, WM_MOUSEWHEEL
     je wp_mouse_wheel
     cmp r1, WM_KEYDOWN
@@ -277,7 +238,6 @@ wnd_proc:
     je wp_dropfiles
     cmp r1, WM_DESTROY
     je wp_destroy
-
 wp_default:
     store [ARG_WND + 0], r0
     store [ARG_WND + 8], r1
@@ -287,179 +247,155 @@ wp_default:
     set r1, ARG_WND
     callwinx r0, r1
     ret
-
 wp_erase:
     set r0, 1
     ret
 
-wp_paint:
-    // BeginPaint(hwnd, &STRUCT_PAINT) -> win_present_dc(hdc) -> EndPaint(hwnd, &STRUCT_PAINT)
-    push r0                        // save hwnd
+// wp_point(r3 = lParam) -> r4 = x, r5 = y, both signed
+wp_point:
+    mov r4, r3
+    shl r4, 48
+    sar r4, 48
+    mov r5, r3
+    shl r5, 32
+    sar r5, 48
+    ret
+
+wp_paint:                      // also reached from Windows' own loop while the user drags the frame
+    push r0
     store [ARG_WND + 0], r0
     ptr r1, [STRUCT_PAINT]
     store [ARG_WND + 8], r1
     load r0, [FP_BEGINPAINT]
     set r1, ARG_WND
-    callwinx r0, r1                // r0 = hdc
+    callwinx r0, r1
+    push r0
+    call redraw
+    pop r0
     call win_present_dc
-    pop r0                         // hwnd
+    pop r0
     store [ARG_WND + 0], r0
     ptr r1, [STRUCT_PAINT]
     store [ARG_WND + 8], r1
     load r0, [FP_ENDPAINT]
     set r1, ARG_WND
     callwinx r0, r1
-    set r0, 0
-    ret
+    jmp wp_ret0
 
 wp_size:
-    // lParam low16 = w, high16 = h
+    cmp r2, 1                  // SIZE_MINIMIZED: no point in drawing until the window is back
+    je wp_minimized
     mov r4, r3
-    and r4, 0xFFFF
+    and r4, 0xFFFF             // r4 = width
     mov r5, r3
-    shr r5, 16
-    and r5, 0xFFFF
+    shl r5, 32
+    shr r5, 48                 // r5 = height
     cmp r4, 16
-    jl wp_size_done
+    jl wp_ret0
     cmp r5, 16
-    jl wp_size_done
+    jl wp_ret0
+    load r6, [S_HIDDEN]
+    store [S_HIDDEN], 0
+    load r0, [S_WIN_W]
+    sub r0, r4
+    or r6, r0
+    load r0, [S_WIN_H]
+    sub r0, r5
+    or r6, r0
+    je wp_ret0                 // nothing changed
     store [S_WIN_W], r4
     store [S_WIN_H], r5
+    store [S_DIRTY], 1
     load r0, [V_AUTO_FIT]
     cmp r0, 1
-    jne wp_size_mark
+    jne wp_ret0
     call view_fit_window
-wp_size_mark:
-    set r0, 1
-    store [S_DIRTY], r0
-wp_size_done:
+    jmp wp_ret0
+wp_minimized:
+    store [S_HIDDEN], 1
+wp_ret0:
     set r0, 0
     ret
 
 wp_lbtn_down:
-    // Extract signed 16-bit x, y from lParam
-    mov r4, r3
-    shl r4, 48
-    sar r4, 48
-    mov r5, r3
-    shr r5, 16
-    shl r5, 48
-    sar r5, 48
+    call wp_point
     store [V_DRAG_X], r4
     store [V_DRAG_Y], r5
-    set r4, 1
-    store [V_DRAGGING], r4
+    store [V_DRAGGING], 1
     store [ARG_WND + 0], r0
     load r0, [FP_SETCAPTURE]
     set r1, ARG_WND
     callwinx r0, r1
-    set r0, 0
-    ret
+    jmp wp_ret0
 
 wp_lbtn_up:
-    set r4, 0
-    store [V_DRAGGING], r4
+    store [V_DRAGGING], 0
     load r0, [FP_RELCAPTURE]
-    set r1, ARG_WND
-    callwinx r0, r1
-    set r0, 0
-    ret
+    callwin r0
+    jmp wp_ret0
 
 wp_mouse_move:
     load r4, [V_DRAGGING]
     cmp r4, 0
-    je wp_mm_done
-    mov r4, r3
-    shl r4, 48
-    sar r4, 48                     // cur_x
-    mov r5, r3
-    shr r5, 16
-    shl r5, 48
-    sar r5, 48                     // cur_y
+    je wp_ret0
+    and r2, 1                  // MK_LBUTTON not held: the release went to some other window
+    store [V_DRAGGING], r2
+    je wp_ret0
+    call wp_point
     load r6, [V_DRAG_X]
     load r7, [V_DRAG_Y]
     store [V_DRAG_X], r4
     store [V_DRAG_Y], r5
-    sub r4, r6                     // dx
-    sub r5, r7                     // dy
-    shl r4, 16
-    shl r5, 16
-    load r6, [V_OX_FP]
-    add r6, r4
-    store [V_OX_FP], r6
-    load r7, [V_OY_FP]
-    add r7, r5
-    store [V_OY_FP], r7
-    set r0, 0
-    store [V_AUTO_FIT], r0
-    set r0, 1
-    store [S_DIRTY], r0
-wp_mm_done:
-    set r0, 0
-    ret
+    sub r4, r6
+    sub r5, r7
+    mov r6, r4
+    or r6, r5
+    je wp_ret0
+    call pan_view
+    jmp wp_ret0
 
-wp_mouse_wheel:
-    // wParam high16 = signed wheel delta; lParam = screen (x, y)
-    mov r4, r2
-    shr r4, 16
-    shl r4, 48
-    sar r4, 48                     // delta
-    set r6, 0
-    cmp r4, 0
-    jle wp_mw_dir
-    set r6, 1                      // zoom in!
-wp_mw_dir:
-    // Convert screen coords in lParam to client coords via ScreenToClient
-    mov r4, r3
-    shl r4, 48
-    sar r4, 48
-    mov r5, r3
-    shr r5, 16
-    shl r5, 48
-    sar r5, 48
+wp_mouse_wheel:                // wParam high word = travel, lParam = screen position
+    call wp_point
     stored [STRUCT_POINT + 0], r4
     stored [STRUCT_POINT + 4], r5
+    mov r6, r2
+    shl r6, 32
+    sar r6, 48
+    load r4, [V_WHEEL]
+    add r6, r4                 // r6 = travel not yet used; one notch is 120, touchpads send less
     store [ARG_WND + 0], r0
     ptr r1, [STRUCT_POINT]
     store [ARG_WND + 8], r1
     load r0, [FP_SCRTOCLI]
     set r1, ARG_WND
     callwinx r0, r1
-
+wp_notch:
+    set r2, 1
+    cmp r6, 120
+    jge wp_zoom
+    set r2, 0
+    cmp r6, -120
+    jle wp_zoom
+    store [V_WHEEL], r6
+    jmp wp_ret0
+wp_zoom:
+    sub r6, 120
+    cmp r2, 1
+    je wp_zoom_at
+    add r6, 240
+wp_zoom_at:
     loadd r0, [STRUCT_POINT + 0]
     shl r0, 32
     sar r0, 32
     loadd r1, [STRUCT_POINT + 4]
     shl r1, 32
     sar r1, 32
-    mov r2, r6
     call view_zoom_at
-    set r0, 0
-    ret
+    jmp wp_notch
 
 wp_keydown:
-    cmp r2, VK_ESCAPE
-    je wpk_esc
-    cmp r2, 'O'
-    je wpk_open
-    cmp r2, 'H'
-    je wpk_hud
-    cmp r2, '0'
-    je wpk_fit
-    cmp r2, '1'
-    je wpk_100
-    cmp r2, VK_OEM_PLUS
-    je wpk_zin
-    cmp r2, VK_ADD
-    je wpk_zin
-    cmp r2, VK_OEM_MINUS
-    je wpk_zout
-    cmp r2, VK_SUBTRACT
-    je wpk_zout
-    cmp r2, VK_SPACE
-    je wpk_space
-    cmp r2, 'R'
-    je wpk_restart
+    set r4, 0
+    set r5, 0
     cmp r2, VK_LEFT
     je wpk_left
     cmp r2, VK_RIGHT
@@ -468,414 +404,332 @@ wp_keydown:
     je wpk_up
     cmp r2, VK_DOWN
     je wpk_down
-    jmp wp_default
-
-wpk_esc:
+    cmp r2, VK_SPACE
+    je wpk_space
+    cmp r2, 'O'
+    je wpk_open
+    cmp r2, 'H'
+    je wpk_hud
+    cmp r2, '0'
+    je wpk_fit
+    cmp r2, '1'
+    je wpk_100
+    cmp r2, 'R'
+    je wpk_restart
+    cmp r2, VK_OEM_PLUS
+    je wpk_zoom_in
+    cmp r2, VK_ADD
+    je wpk_zoom_in
+    cmp r2, VK_OEM_MINUS
+    je wpk_zoom_out
+    cmp r2, VK_SUBTRACT
+    je wpk_zoom_out
+    cmp r2, VK_ESCAPE
+    jne wp_default
     store [ARG_WND + 0], r0
     load r0, [FP_DESTROYWIN]
     set r1, ARG_WND
     callwinx r0, r1
-    set r0, 0
-    ret
+    jmp wp_ret0
+wpk_left:
+    set r4, PAN_KEY_STEP
+    jmp wpk_pan
+wpk_right:
+    set r4, -PAN_KEY_STEP
+    jmp wpk_pan
+wpk_up:
+    set r5, PAN_KEY_STEP
+    jmp wpk_pan
+wpk_down:
+    set r5, -PAN_KEY_STEP
+wpk_pan:
+    call pan_view
+    jmp wp_ret0
 wpk_open:
-    set r0, 1
-    store [S_PENDING_OPEN], r0
-    set r0, 0
-    ret
+    store [S_PENDING_OPEN], 1  // the dialog runs its own message loop: not from in here
+    jmp wp_ret0
 wpk_hud:
     load r0, [S_SHOW_HUD]
     xor r0, 1
     store [S_SHOW_HUD], r0
-    set r0, 1
-    store [S_DIRTY], r0
-    set r0, 0
-    ret
+    store [S_DIRTY], 1
+    jmp wp_ret0
 wpk_fit:
     call view_fit_window
-    set r0, 0
-    ret
+    jmp wp_ret0
 wpk_100:
     call view_zoom_100
-    set r0, 0
-    ret
-wpk_zin:
-    load r0, [S_WIN_W]
-    shr r0, 1
-    load r1, [S_WIN_H]
-    shr r1, 1
+    jmp wp_ret0
+wpk_zoom_in:
     set r2, 1
-    call view_zoom_at
-    set r0, 0
-    ret
-wpk_zout:
+    jmp wpk_zoom
+wpk_zoom_out:
+    set r2, 0
+wpk_zoom:
     load r0, [S_WIN_W]
     shr r0, 1
     load r1, [S_WIN_H]
     shr r1, 1
-    set r2, 0
     call view_zoom_at
-    set r0, 0
-    ret
+    jmp wp_ret0
 wpk_space:
     load r0, [M_IS_VIDEO]
     cmp r0, 0
-    je wpk_ret0
+    je wp_ret0
+    load r1, [M_PLAYING]
+    xor r1, 1
+    store [M_PLAYING], r1
+    store [S_DIRTY], 1
     load r0, [M_VID_EOF]
     cmp r0, 0
-    je wpk_sp_tog
-    set r0, 1
-    store [S_PENDING_SEEK0], r0
-    store [M_PLAYING], r0
-    jmp wpk_ret0
-wpk_sp_tog:
-    load r0, [M_PLAYING]
-    xor r0, 1
-    store [M_PLAYING], r0
-    set r0, 1
-    store [S_DIRTY], r0
-    jmp wpk_ret0
+    je wp_ret0
+    store [M_PLAYING], 1       // it had stopped at the end: from the start then
 wpk_restart:
     load r0, [M_IS_VIDEO]
-    cmp r0, 0
-    je wpk_ret0
-    set r0, 1
     store [S_PENDING_SEEK0], r0
-    jmp wpk_ret0
-wpk_left:
-    load r0, [V_OX_FP]
-    add r0, 0x00400000             // +64px
-    store [V_OX_FP], r0
-    set r0, 1
-    store [S_DIRTY], r0
-    jmp wpk_ret0
-wpk_right:
-    load r0, [V_OX_FP]
-    sub r0, 0x00400000
-    store [V_OX_FP], r0
-    set r0, 1
-    store [S_DIRTY], r0
-    jmp wpk_ret0
-wpk_up:
-    load r0, [V_OY_FP]
-    add r0, 0x00400000
-    store [V_OY_FP], r0
-    set r0, 1
-    store [S_DIRTY], r0
-    jmp wpk_ret0
-wpk_down:
-    load r0, [V_OY_FP]
-    sub r0, 0x00400000
-    store [V_OY_FP], r0
-    set r0, 1
-    store [S_DIRTY], r0
-wpk_ret0:
-    set r0, 0
-    ret
+    jmp wp_ret0
 
 wp_dropfiles:
-    // DragQueryFileA(hDrop=r2, 0, &PATH_ANSI, 1020)
+    push r2                    // hDrop
+    load r0, [FP_DRAGQUERY]
+    cmp r0, 0
+    jne wp_drop_query
+    set r0, DLL_SHELL32        // only needed from the first drop on
+    set r1, FNS_SHELL32
+    set r2, FP_SHELL32
+    call load_procs
+    cmp r0, 0
+    je wp_drop_done
+wp_drop_query:
+    pop r2
     push r2
-    store [ARG_WND + 0], r2
-    set r0, 0
-    store [ARG_WND + 8], r0
-    ptr r0, [PATH_ANSI]
+    store [ARG_WND + 0], r2    // DragQueryFileW(hDrop, 0, PATH_PICKED, PATH_CHARS)
+    store [ARG_WND + 8], 0
+    ptr r0, [PATH_PICKED]
     store [ARG_WND + 16], r0
-    set r0, 1020
-    store [ARG_WND + 24], r0
+    store [ARG_WND + 24], PATH_CHARS
     load r0, [FP_DRAGQUERY]
     set r1, ARG_WND
     callwinx r0, r1
+    and r0, 0xFFFFFFFF
+    je wp_drop_finish
+    store [S_PENDING_LOAD], 1
+wp_drop_finish:
     pop r2
+    push r2
     store [ARG_WND + 0], r2
     load r0, [FP_DRAGFINISH]
     set r1, ARG_WND
     callwinx r0, r1
-    set r0, 1
-    store [S_PENDING_LOAD], r0
-    set r0, 0
-    ret
+wp_drop_done:
+    pop r2
+    jmp wp_ret0
 
 wp_destroy:
-    set r0, 0
-    store [S_RUNNING], r0
-    store [ARG_WND + 0], r0
+    store [ARG_WND + 0], 0
     load r0, [FP_POSTQUIT]
     set r1, ARG_WND
     callwinx r0, r1
-    set r0, 0
-    ret
+    jmp wp_ret0
 
 // --- Create Native Win32 Window ---
-// create_viewer_window() -> r0 = HWND (or 0 on fail)
+// create_viewer_window() -> r0 = HWND (or 0 on fail)                              clobbers r1..r7
 create_viewer_window:
-    // Zero WNDCLASSEXA (80 bytes)
+    load r0, [FP_DPIAWARE]
+    callwin r0                 // 1:1 means real screen pixels, not a stretched picture of the window
+    set r0, WND_CLASS_NAME
+    set r1, W_CLASS_NAME
+    call wide_append
+    set r0, WND_DEF_TITLE
+    set r1, TITLE_BUF
+    call wide_append
+
     set r0, STRUCT_WNDCLASS
     set r1, 0
     set r2, 80
     fillb r0, r1, r2
-
-    // Wrap wnd_proc with Win64 cbwrap trampoline!
     cbwrap r4, wnd_proc
-
-    // LoadCursorA(NULL, IDC_ARROW=32512)
     set r0, 0
-    set r1, 32512
+    set r1, 32512              // IDC_ARROW
     load r7, [FP_LOADCURSOR]
     callwin r7
-    mov r5, r0
-
-    set r0, 80
-    stored [STRUCT_WNDCLASS + 0], r0      // cbSize
-    set r0, 3
-    stored [STRUCT_WNDCLASS + 4], r0      // CS_HREDRAW | CS_VREDRAW
-    store [STRUCT_WNDCLASS + 8], r4       // lpfnWndProc
+    store [STRUCT_WNDCLASS + 40], r0
+    stored [STRUCT_WNDCLASS + 0], 80
+    stored [STRUCT_WNDCLASS + 4], 0x23 // CS_HREDRAW | CS_VREDRAW | CS_OWNDC
+    store [STRUCT_WNDCLASS + 8], r4
     load r0, [S_HINST]
-    store [STRUCT_WNDCLASS + 24], r0      // hInstance
-    store [STRUCT_WNDCLASS + 40], r5      // hCursor
-    set r0, 0
-    store [STRUCT_WNDCLASS + 48], r0      // hbrBackground = NULL (zero flicker)
-    ptr r0, [WND_CLASS_NAME]
-    store [STRUCT_WNDCLASS + 64], r0      // lpszClassName
-
+    store [STRUCT_WNDCLASS + 24], r0
+    store [ARG_MAIN + 80], r0
+    ptr r0, [W_CLASS_NAME]
+    store [STRUCT_WNDCLASS + 64], r0
+    store [ARG_MAIN + 8], r0
     ptr r0, [STRUCT_WNDCLASS]
     load r7, [FP_REGCLASS]
     callwin r7
 
-    // CreateWindowExA (12 args via callwinx!)
-    set r0, 0x00000010                    // WS_EX_ACCEPTFILES
-    store [ARG_MAIN + 0], r0
-    ptr r0, [WND_CLASS_NAME]
-    store [ARG_MAIN + 8], r0
-    ptr r0, [WND_DEF_TITLE]
+    // CreateWindowExW (12 arguments); shown only after the first frame is drawn: no white flash
+    store [ARG_MAIN + 0], 0x10 // WS_EX_ACCEPTFILES
+    ptr r0, [TITLE_BUF]
     store [ARG_MAIN + 16], r0
-    set r0, 0x00CF0000                    // WS_OVERLAPPEDWINDOW (shown AFTER first frame rendered -> zero white flash!)
-    store [ARG_MAIN + 24], r0
-    set r0, 0x80000000                    // CW_USEDEFAULT
-    store [ARG_MAIN + 32], r0
-    store [ARG_MAIN + 40], r0
-    set r0, 1280
-    store [ARG_MAIN + 48], r0
-    set r0, 720
-    store [ARG_MAIN + 56], r0
-    set r0, 0
-    store [ARG_MAIN + 64], r0
-    store [ARG_MAIN + 72], r0
-    load r0, [S_HINST]
-    store [ARG_MAIN + 80], r0
-    set r0, 0
-    store [ARG_MAIN + 88], r0
-
+    store [ARG_MAIN + 24], 0x00CF0000 // WS_OVERLAPPEDWINDOW
+    store [ARG_MAIN + 32], 0x80000000 // CW_USEDEFAULT
+    store [ARG_MAIN + 40], 0x80000000
+    store [ARG_MAIN + 48], 1280
+    store [ARG_MAIN + 56], 720
+    store [ARG_MAIN + 64], 0
+    store [ARG_MAIN + 72], 0
+    store [ARG_MAIN + 88], 0
     load r0, [FP_CREATEWIN]
     set r1, ARG_MAIN
     callwinx r0, r1
     store [S_HWND], r0
     cmp r0, 0
     je cvw_done
-
-    // Enable Drag & Drop
     mov r4, r0
-    set r1, 1
-    load r7, [FP_DRAGACCEPT]
-    callwin r7
-
-    // Get actual client size
-    mov r0, r4
     ptr r1, [STRUCT_RECT]
     load r7, [FP_GETCLIRECT]
     callwin r7
     loadd r0, [STRUCT_RECT + 8]
     loadd r1, [STRUCT_RECT + 12]
     cmp r0, 16
-    jl cvw_def_sz
+    jl cvw_sized
     cmp r1, 16
-    jl cvw_def_sz
+    jl cvw_sized
     store [S_WIN_W], r0
     store [S_WIN_H], r1
-    jmp cvw_show
-cvw_def_sz:
-    set r0, 1280
-    set r1, 720
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-
-cvw_show:
+cvw_sized:
     mov r0, r4
 cvw_done:
     ret
 
+// --- Headless Verification & Benchmark Mode (--verify <file>) ---
+
 // buf_append_hex64(r1 = dst_ram, r0 = u64_val) -> appends uppercase hex (no leading 0x), advances r1
 buf_append_hex64:
-    push r0
     push r2
     push r3
-    push r4
-    set r2, 60
-    set r4, 0                      // started flag
-bah_lp:
+    set r2, 64
+bah_skip:                      // leading zeros
+    sub r2, 4
+    je bah_digit
+    mov r3, r0
+    shr r3, r2
+    cmp r3, 0
+    je bah_skip
+bah_digit:
     mov r3, r0
     shr r3, r2
     and r3, 15
-    cmp r4, 0
-    jne bah_emit
-    cmp r3, 0
-    jne bah_start
-    cmp r2, 0
-    je bah_start
-    jmp bah_next
-bah_start:
-    set r4, 1
-bah_emit:
-    add r3, STR_HEX_DIGITS
-    loadb r3, [r3]
+    add r3, '0'
+    cmp r3, '9'
+    jle bah_put
+    add r3, 7
+bah_put:
     storeb [r1], r3
     inc r1
-bah_next:
-    cmp r2, 0
-    je bah_done
     sub r2, 4
-    jmp bah_lp
-bah_done:
+    jns bah_digit
     storeb [r1], 0
-    pop r4
     pop r3
     pop r2
-    pop r0
     ret
 
-// --- Headless Verification & Benchmark Mode (--verify <file>) ---
+// append_size(r1 = dst_ram) -> appends " RES=WxH"                                     clobbers r0
+append_size:
+    set r0, STR_OUT_RES
+    call buf_append_str
+    load r0, [M_IMG_W]
+    call buf_append_uint
+    storeb [r1], 'x'
+    inc r1
+    load r0, [M_IMG_H]
+    jmp buf_append_uint
+
+// time_frames() -> r0 = microseconds to render 60 frames (at least 1)               clobbers r1, r4, r5
+time_frames:
+    call qpc_now
+    mov r5, r0
+    set r4, 60
+tf_frame:
+    call render_frame
+    dec r4
+    jne tf_frame
+    call qpc_now
+    sub r0, r5
+    call qpc_to_us
+    set r1, 1
+    cmp r0, r1
+    cmovl r0, r1
+    ret
+
 run_verify_mode:
-    call media_load_file
+    call path_to_ansi
+    call media_load_path
     cmp r0, 1
     je rvm_ok
     prints STR_OUT_FAIL
     prints PATH_ANSI
     putc '\n'
+    call cleanup_all
     halt 1
-
 rvm_ok:
-    // Create real 1280x720 GDI DIBSection surface and render 60 frames!
-    set r0, 1280
-    set r1, 720
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
+    load r0, [S_WIN_W]         // a real 1280x720 DIB section, just without a window
+    load r1, [S_WIN_H]
     call dib_ensure
     call view_fit_window
 
-    // If video, step 30 frames and time per-frame GPU decode latency!
-    set r0, 0
-    store [M_VID_DECODE_US], r0
-    load r0, [M_IS_VIDEO]
-    cmp r0, 0
-    je rvm_bench
+    set r4, 0                  // r4 = frames stepped: up to 30, for the time per decoded frame
     call qpc_now
-    push r0                        // video step bench start
-    set r4, 0
-rvm_vid_lp:
+    mov r5, r0
+rvm_step:
+    call video_step_frame      // 0 for a picture
+    cmp r0, 0
+    je rvm_stepped
+    inc r4
     cmp r4, 30
-    jge rvm_vid_done
-    call video_step_frame
-    cmp r0, 0
-    je rvm_vid_done
-    inc r4
-    jmp rvm_vid_lp
-rvm_vid_done:
-    pop r1
+    jne rvm_step
+rvm_stepped:
+    set r0, 0
     cmp r4, 0
-    jle rvm_bench
+    je rvm_render
     call qpc_now
-    sub r0, r1
+    sub r0, r5
     call qpc_to_us
-    udiv r0, r4                    // avg microseconds per decoded video frame!
+    udiv r0, r4
+rvm_render:
     store [M_VID_DECODE_US], r0
-
-rvm_bench:
-    // 1) Benchmark Fit-to-Window (scaled DDA + SSE2 HUD) for 60 frames
-    call qpc_now
-    mov r5, r0
-    set r4, 0
-rvm_ren_lp:
-    cmp r4, 60
-    jge rvm_ren_done
-    call render_frame
-    inc r4
-    jmp rvm_ren_lp
-rvm_ren_done:
-    call qpc_now
-    sub r0, r5
-    call qpc_to_us
-    mov r6, r0
-    cmp r6, 1
-    jge rvm_us_ok
-    set r6, 1
-rvm_us_ok:
-    mov r7, r6
-    set r1, 60
-    udiv r7, r1                           // avg fit render us
-    set r4, 60000000
-    udiv r4, r6                           // fit FPS
-    push r4                               // save fit FPS on stack (not C_TMP6!)
-    push r7                               // save fit US on stack (not C_TMP7!)
-
-    // 2) Benchmark 1:1 Native Pixel Zoom (SSE2 vcopy4 / NV12 LUT) for 60 frames
-    call view_zoom_100
-    call qpc_now
-    mov r5, r0
-    set r4, 0
-rvm_1to1_lp:
-    cmp r4, 60
-    jge rvm_1to1_done
-    call render_frame
-    inc r4
-    jmp rvm_1to1_lp
-rvm_1to1_done:
-    call qpc_now
-    sub r0, r5
-    call qpc_to_us
-    cmp r0, 1
-    jge rvm_1us_ok
-    set r0, 1
-rvm_1us_ok:
-    set r4, 60000000
-    udiv r4, r0                           // 1:1 native FPS
-    push r4
-
-    // Compute deterministic pixel checksum
+    call time_frames           // 1) fitted to the window, HUD included
+    mov r6, r0                 // r6 = us per 60 frames
+    call view_zoom_100         // 2) 1:1
+    call time_frames
+    mov r7, r0                 // r7 = us per 60 frames
     call compute_media_checksum
     mov r5, r0
-    pop r4                                // 1:1 native FPS
-    pop r7                                // avg fit render us
-    pop r6                                // fit FPS
 
-    // Format single clean verification line into HUD_TEXT_BUF
     set r1, HUD_TEXT_BUF
     set r0, STR_OUT_DEC
     call buf_append_str
     load r0, [M_DEC_TAG]
     call buf_append_str
-    set r0, STR_OUT_RES
-    call buf_append_str
-    load r0, [M_IMG_W]
-    call buf_append_uint
-    set r2, 'x'
-    storeb [r1], r2
-    inc r1
-    load r0, [M_IMG_H]
-    call buf_append_uint
+    call append_size
     set r0, STR_OUT_DUS
     call buf_append_str
     load r0, [S_DECODE_US]
     call buf_append_uint
     set r0, STR_OUT_RFPS
     call buf_append_str
-    mov r0, r6
+    set r0, 60000000
+    udiv r0, r6
     call buf_append_uint
     set r0, STR_OUT_RUS
     call buf_append_str
-    mov r0, r7
+    mov r0, r6
+    udiv r0, 60
     call buf_append_uint
     set r0, STR_OUT_1FPS
     call buf_append_str
-    mov r0, r4
+    set r0, 60000000
+    udiv r0, r7
     call buf_append_uint
     set r0, STR_OUT_VF
     call buf_append_str
@@ -891,49 +745,48 @@ rvm_1us_ok:
     call buf_append_hex64
     prints HUD_TEXT_BUF
     putc '\n'
-
     call cleanup_all
     halt 0
 
 // --- Cleanup ---
 cleanup_all:
-    call video_close
+    call media_release
     call dib_destroy
     load r0, [S_MEMDC]
     cmp r0, 0
-    je ca_no_dc
+    je ca_dc
     load r7, [FP_DELETEDC]
     callwin r7
-ca_no_dc:
-    load r0, [M_PIXELS]
-    call win_free
-    load r0, [C_WIC_FAC]
-    call com_release
-    load r0, [C_DXGI_MAN]
-    call com_release
-    load r0, [C_D3D_CTX]
-    call com_release
-    load r0, [C_D3D_DEV]
-    call com_release
+ca_dc:
+    set r1, C_WIC_FAC
+    call com_drop
+    set r1, C_DXGI_MAN
+    call com_drop
+    set r1, C_D3D_CTX
+    call com_drop
+    set r1, C_D3D_DEV
+    call com_drop
     load r0, [C_MF_INIT]
     cmp r0, 0
-    je ca_no_mf
+    je ca_mf
     load r7, [FP_MFSHUTDOWN]
     callwin r7
-ca_no_mf:
+ca_mf:
     load r0, [C_COM_INIT]
-    cmp r0, 0
-    je ca_no_com
+    cmp r0, 1
+    jne ca_com
     load r7, [FP_COUNINIT]
     callwin r7
-ca_no_com:
-    load r0, [C_WINMM_ON]
+ca_com:
+    load r0, [S_TIMER]
+    cmp r0, 0
+    je ca_timer
+    sys 5                      // CloseHandle
+ca_timer:
+    load r0, [S_PERIOD_ON]
     cmp r0, 0
     je ca_done
     load r7, [FP_TIMEEND]
-    cmp r7, 0
-    je ca_done
-    set r0, 1
     callwin r7
 ca_done:
     ret
@@ -942,219 +795,221 @@ ca_done:
 // MAIN ENTRY POINT
 // ============================================================================
 main:
-    // Initialize defaults
-    set r0, 1280
-    store [S_WIN_W], r0
-    set r0, 720
-    store [S_WIN_H], r0
-    set r0, 1
-    store [S_RUNNING], r0
-    store [S_DIRTY], r0
-    store [S_SHOW_HUD], r0
-    store [V_AUTO_FIT], r0
-    set r0, 65536
-    store [V_ZOOM_FP], r0
-    set r0, 240
-    store [S_FPS_TENTHS], r0
-    set r0, TAG_NONE
-    store [M_DEC_TAG], r0
-
+    store [S_WIN_W], 1280
+    store [S_WIN_H], 720
+    store [S_DIRTY], 1
+    store [S_SHOW_HUD], 1
+    store [S_FPS_TENTHS], 240
+    store [V_AUTO_FIT], 1
+    store [V_ZOOM_FP], 65536
     call qpc_init
-    call yuv_lut_init
+    load r0, [S_QPC_FREQ]
+    udiv r0, 24
+    store [S_FRAME_AVG], r0    // until there is something to measure
+    call render_init
     call win32_init_core
+    cmp r0, 0
+    je main_cannot
     call parse_cli
-
-    // Branch to --verify headless mode?
     load r0, [V_MODE]
-    cmp r0, 1
+    cmp r0, MODE_VERIFY
     je run_verify_mode
-
-    // Create native Win32 GUI window!
+    store [V_LOOP], 1
     call create_viewer_window
     cmp r0, 0
-    jne main_win_ok
+    jne main_window
+main_cannot:
     halt 1
-
-main_win_ok:
-    // If file path was supplied on CLI, load immediately!
-    loadb r0, [PATH_ANSI]
+main_window:
+    loadw r0, [PATH_WIDE]
     cmp r0, 0
-    je main_init_dib
-    call media_load_file
-    cmp r0, 1
-    jne main_init_dib
-    call view_fit_window
-    call update_window_title
-
-main_init_dib:
-    load r0, [S_WIN_W]
-    load r1, [S_WIN_H]
-    call dib_ensure
-    call render_frame
-    // Show window ONLY after first frame is already rendered into S_DIBBITS (zero white flash!)
+    je main_show
+    call show_file
+main_show:
+    call redraw
     load r0, [S_HWND]
-    set r1, 5                             // SW_SHOW
+    set r1, 5                  // SW_SHOW
     load r7, [FP_SHOWWIN]
     callwin r7
     load r0, [S_HWND]
     load r7, [FP_UPDATEWIN]
     callwin r7
-    call win_present_hwnd
-    set r0, 0
-    store [S_DIRTY], r0
-
     call qpc_now
     store [S_SMOKE_START], r0
 
-    // --- Real-Time Interactive Event & Video Playback Loop ---
 main_loop:
-    load r0, [S_RUNNING]
-    cmp r0, 0
-    je main_exit
-
-    // Drain all pending Win32 messages (non-blocking PeekMessageA)
-msg_pump:
+    // --- 1. Window messages ---
     ptr r0, [STRUCT_MSG]
     store [ARG_MAIN + 0], r0
-    set r0, 0
-    store [ARG_MAIN + 8], r0
-    store [ARG_MAIN + 16], r0
-    store [ARG_MAIN + 24], r0
-    set r0, 1                             // PM_REMOVE
-    store [ARG_MAIN + 32], r0
+    store [ARG_MAIN + 8], 0
+    store [ARG_MAIN + 16], 0
+    store [ARG_MAIN + 24], 0
+    store [ARG_MAIN + 32], 1   // PM_REMOVE
     load r0, [FP_PEEKMSG]
     set r1, ARG_MAIN
     callwinx r0, r1
-    cmp r0, 0
-    je msg_pump_done
-
-    // Check WM_QUIT (0x0012)
+    and r0, 0xFFFFFFFF
+    je ml_requests
     loadd r0, [STRUCT_MSG + 8]
-    cmp r0, 0x0012
-    jne msg_dispatch
-    set r0, 0
-    store [S_RUNNING], r0
-    jmp main_exit
-
-msg_dispatch:
+    cmp r0, WM_QUIT
+    je main_exit
     ptr r0, [STRUCT_MSG]
     load r7, [FP_TRANSMSG]
     callwin r7
     ptr r0, [STRUCT_MSG]
     load r7, [FP_DISPATCHMSG]
     callwin r7
-    jmp msg_pump
+    jmp main_loop
 
-msg_pump_done:
-    load r0, [S_RUNNING]
-    cmp r0, 0
-    je main_exit
-
-    // Handle pending Open Dialog (O key)
+    // --- 2. What the window procedure asked for ---
+ml_requests:
     load r0, [S_PENDING_OPEN]
     cmp r0, 0
-    je chk_pend_load
-    set r0, 0
-    store [S_PENDING_OPEN], r0
+    je ml_load
+    store [S_PENDING_OPEN], 0
     call open_file_dialog
     cmp r0, 1
-    jne chk_pend_load
-    set r0, 1
-    store [S_PENDING_LOAD], r0
-
-chk_pend_load:
+    jne ml_load
+    store [S_PENDING_LOAD], 1
+ml_load:
     load r0, [S_PENDING_LOAD]
     cmp r0, 0
-    je chk_pend_seek
-    set r0, 0
-    store [S_PENDING_LOAD], r0
-    call media_load_file
-    cmp r0, 1
-    jne chk_pend_seek
-    call view_fit_window
-    call update_window_title
-
-chk_pend_seek:
+    je ml_seek
+    store [S_PENDING_LOAD], 0
+    set r0, PATH_WIDE
+    set r1, PATH_PICKED
+    set r2, PATH_BYTES
+    blit r0, r1, r2
+    call show_file
+ml_seek:
     load r0, [S_PENDING_SEEK0]
     cmp r0, 0
-    je chk_video_tick
-    set r0, 0
-    store [S_PENDING_SEEK0], r0
+    je ml_video
+    store [S_PENDING_SEEK0], 0
     call video_seek_start
-    call video_step_frame
     call qpc_now
-    load r1, [M_VID_INT_QPC]
-    add r0, r1
     store [M_VID_NEXT_QPC], r0
-    set r0, 1
-    store [S_DIRTY], r0
+    jmp ml_step                // shows the first frame even while paused
 
-chk_video_tick:
-    // Advance hardware-decoded video frames at exact QPC cadence!
-    load r0, [M_IS_VIDEO]
-    cmp r0, 0
-    je chk_redraw
+    // --- 3. The next video frame, once its time has come ---
+ml_video:
     load r0, [M_PLAYING]
     cmp r0, 0
-    je chk_redraw
+    je ml_draw
     call qpc_now
     load r1, [M_VID_NEXT_QPC]
     cmp r0, r1
-    jl chk_redraw
-    // Time for next video frame!
-    push r0
+    jl ml_draw
+ml_step:
     call video_step_frame
-    cmp r0, 1
-    je vid_step_ok
-    // Reached EOF: seamlessly loop back to frame 0!
-    call video_seek_start
-    call video_step_frame
-vid_step_ok:
-    pop r0                         // now (QPC before decode)
-    // True-cadence scheduling: advance target deadline by exact frame interval (snap if >2 frames behind)
-    load r1, [M_VID_NEXT_QPC]
-    load r2, [M_VID_INT_QPC]
-    add r1, r2
-    call qpc_now                   // r0 = current QPC after decode
-    mov r3, r2
-    shl r3, 1
-    add r3, r1                     // r1 + 2*interval
-    cmp r0, r3
-    jle vid_sched_set
-    mov r1, r0
-    add r1, r2                     // resync smoothly after hitch
-vid_sched_set:
-    store [M_VID_NEXT_QPC], r1
-    set r0, 1
-    store [S_DIRTY], r0
+    cmp r0, 0
+    jne ml_stepped
+    store [M_PLAYING], 0       // looping happens inside: here not even the start can be read
+ml_stepped:
+    call video_schedule
+    store [S_DIRTY], 1
 
-chk_redraw:
+    // --- 4. Drawing ---
+ml_draw:
+    load r0, [S_HIDDEN]
+    cmp r0, 0
+    jne ml_smoke
     load r0, [S_DIRTY]
     cmp r0, 0
-    je chk_smoke_exit
-    set r0, 0
-    store [S_DIRTY], r0
-    load r0, [S_WIN_W]
-    load r1, [S_WIN_H]
-    call dib_ensure
-    call render_frame
+    je ml_smoke
+    call redraw
     call win_present_hwnd
 
-chk_smoke_exit:
-    // In --smoke-window mode, run for 200ms painting real live frames, then report & close cleanly!
+    // --- 5. Waiting: for input or the next video frame, without using any CPU time ---
+ml_smoke:
     load r0, [V_MODE]
-    cmp r0, 2
-    jne main_sleep
-    set r0, 1
-    store [S_DIRTY], r0                   // keep pumping live frames during smoke test
+    cmp r0, MODE_SMOKE
+    je smoke_test
+    set r2, 0                  // r2 = handles to wait for
+    set r3, -1                 // r3 = milliseconds, -1 = until something happens
+    load r0, [M_PLAYING]
+    cmp r0, 0
+    je ml_idle
+    call qpc_now
+    load r4, [M_VID_NEXT_QPC]
+    sub r4, r0                 // r4 = ticks until the frame is due
+    jle main_loop
+    load r0, [S_TIMER]
+    cmp r0, 0
+    je ml_coarse
+    mov r0, r4                 // SetWaitableTimer(S_TIMER, &due, 0, NULL, NULL, FALSE)
+    mul r0, 10000000
+    load r1, [S_QPC_FREQ]
+    udiv r0, r1
+    neg r0
+    store [S_TIMER_DUE], r0    // negative = from now, in 100 ns
+    load r0, [S_TIMER]
+    store [ARG_MAIN + 0], r0
+    ptr r0, [S_TIMER_DUE]
+    store [ARG_MAIN + 8], r0
+    store [ARG_MAIN + 16], 0
+    store [ARG_MAIN + 24], 0
+    store [ARG_MAIN + 32], 0
+    store [ARG_MAIN + 40], 0
+    load r0, [FP_SETTIMER]
+    set r1, ARG_MAIN
+    callwinx r0, r1
+    set r2, 1
+    jmp ml_wait
+ml_coarse:
+    mov r0, r4
+    call qpc_to_us
+    udiv r0, 1000              // the timer tick is 1 ms, see timer_init
+    lea r3, r0 + 1
+    jmp ml_wait
+
+ml_idle:                       // nothing moves; only a notice in the HUD ends by itself
+    load r4, [S_NOTICE]
+    cmp r4, 0
+    je ml_wait
+    call qpc_now
+    sub r4, r0
+    jg ml_notice
+    store [S_NOTICE], 0
+    store [S_DIRTY], 1
+    jmp main_loop
+ml_notice:
+    mov r0, r4
+    call qpc_to_us
+    udiv r0, 1000
+    lea r3, r0 + 1
+ml_wait:                       // MsgWaitForMultipleObjectsEx(r2, &S_TIMER, r3, QS_ALLINPUT, INPUTAVAILABLE)
+    store [ARG_MAIN + 0], r2
+    ptr r0, [S_TIMER]
+    store [ARG_MAIN + 8], r0
+    store [ARG_MAIN + 16], r3
+    store [ARG_MAIN + 24], 0x04FF
+    store [ARG_MAIN + 32], 4
+    load r0, [FP_MSGWAIT]
+    set r1, ARG_MAIN
+    callwinx r0, r1
+    and r0, 0xFFFFFFFF
+    cmp r0, 0xFFFFFFFF
+    jne main_loop
+    set r0, 8                  // cannot wait like that: poll, but gently
+    load r7, [FP_SLEEP]
+    callwin r7
+    jmp main_loop
+
+main_exit:
+    call cleanup_all
+    halt 0
+
+// --smoke-window: 200 ms of live frames as fast as they can be drawn, a report, and a clean exit
+smoke_test:
+    store [S_DIRTY], 1
     call qpc_now
     load r1, [S_SMOKE_START]
     sub r0, r1
     call qpc_to_us
-    set r1, 200000                        // 200 ms
-    cmp r0, r1
+    cmp r0, 200000
     jl main_loop
-
+    store [V_MODE], MODE_GUI
     set r1, HUD_TEXT_BUF
     set r0, STR_SMK_OK
     call buf_append_str
@@ -1168,49 +1023,10 @@ chk_smoke_exit:
     call buf_append_str
     load r0, [S_FRAME_COUNT]
     call buf_append_uint
-    set r0, STR_OUT_RES
-    call buf_append_str
-    load r0, [M_IMG_W]
-    call buf_append_uint
-    set r2, 'x'
-    storeb [r1], r2
-    inc r1
-    load r0, [M_IMG_H]
-    call buf_append_uint
+    call append_size
     prints HUD_TEXT_BUF
     putc '\n'
-
     load r0, [S_HWND]
     load r7, [FP_DESTROYWIN]
     callwin r7
     jmp main_loop
-
-main_sleep:
-    // Precision pacing: never sleep if next video frame is within 1.5ms; 1ms true sleep (winmm) during video!
-    load r0, [M_IS_VIDEO]
-    cmp r0, 0
-    je ms_static
-    load r0, [M_PLAYING]
-    cmp r0, 0
-    je ms_static
-    call qpc_now
-    load r1, [M_VID_NEXT_QPC]
-    sub r1, r0                     // remaining ticks
-    cmp r1, 0
-    jle main_loop                  // already due -> zero sleep!
-    mov r0, r1
-    call qpc_to_us
-    cmp r0, 1500
-    jl main_loop                   // < 1.5ms away -> spin cleanly for exact cadence!
-    set r0, 1                      // 1ms sleep (exact via timeBeginPeriod(1)!)
-    jmp ms_call
-ms_static:
-    set r0, 8
-ms_call:
-    load r7, [FP_SLEEP]
-    callwin r7
-    jmp main_loop
-
-main_exit:
-    call cleanup_all
-    halt 0

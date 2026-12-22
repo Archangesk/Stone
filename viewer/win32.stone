@@ -2,30 +2,44 @@
 // Stone-View :: Win32, DIBSection, Dialogs & Direct COM Layer (100% Pure Stone)
 // ============================================================================
 
-// --- Global RAM Layout Constants ---
+// --- Window & Loop State ---
 const S_QPC_TMP       = 0x00F0
 const S_HINST         = 0x0100
 const S_HWND          = 0x0108
-const S_MEMDC         = 0x0110
-const S_DIBBMP        = 0x0118
-const S_DIBOLD        = 0x0120
-const S_DIBBITS       = 0x0128
-const S_WIN_W         = 0x0130
-const S_WIN_H         = 0x0138
-const S_RUNNING       = 0x0140
-const S_DIRTY         = 0x0148
-const S_SHOW_HUD      = 0x0150
-const S_QPC_FREQ      = 0x0158
-const S_LAST_QPC      = 0x0160
-const S_FPS_TENTHS    = 0x0168
-const S_FRAME_US      = 0x0170
-const S_DECODE_US     = 0x0178
-const S_FRAME_COUNT   = 0x0180
-const S_DIB_W         = 0x0188
-const S_DIB_H         = 0x0190
-const S_SMOKE_START   = 0x0198
+const S_HDC           = 0x0110   // the window's own DC (CS_OWNDC): fetched once, never released
+const S_MEMDC         = 0x0118
+const S_DIBBMP        = 0x0120
+const S_DIBOLD        = 0x0128
+const S_DIBBITS       = 0x0130
+const S_DIB_W         = 0x0138
+const S_DIB_H         = 0x0140
+const S_WIN_W         = 0x0148
+const S_WIN_H         = 0x0150
+const S_DIRTY         = 0x0160
+const S_SHOW_HUD      = 0x0168
+const S_BUSY          = 0x0170   // 1 while a file loads: WM_PAINT then only repeats the last frame
+const S_NOTICE        = 0x0178   // 1 = the HUD says which file could not be opened
+const S_QPC_FREQ      = 0x0180
+const S_LAST_QPC      = 0x0188
+const S_FPS_TENTHS    = 0x0190
+const S_FRAME_US      = 0x0198
+const S_DECODE_US     = 0x01A0
+const S_FRAME_COUNT   = 0x01A8
+const S_SMOKE_START   = 0x01B0
+const S_PENDING_LOAD  = 0x01B8
+const S_PENDING_OPEN  = 0x01C0
+const S_PENDING_SEEK0 = 0x01C8
+const S_TIMER         = 0x01D0   // high-resolution waitable timer (0 = this Windows has none)
+const S_TIMER_DUE     = 0x01D8
+const S_PERIOD_ON     = 0x01E0   // timeBeginPeriod(1) is active (only without S_TIMER)
+const S_HAS_SSSE3     = 0x01E8
+const S_HIDDEN        = 0x01F0   // 1 while the window is minimized
+const S_FRAME_AVG     = 0x01F8   // average time between frames in QPC ticks
 
-// --- Decoded Media State ---
+// --- Loaded Media: one block, so a failed load can be undone as a whole ---
+const MEDIA_STATE     = 0x0200
+const MEDIA_STATE_LEN = 0x0140
+const MEDIA_SAVED     = 0x0340   // ..0x047F: the previous media while a new file is tried
 const M_PIXELS        = 0x0200
 const M_PIX_CAP       = 0x0208
 const M_IMG_W         = 0x0210
@@ -33,137 +47,165 @@ const M_IMG_H         = 0x0218
 const M_DEC_TAG       = 0x0220
 const M_IS_VIDEO      = 0x0228
 const M_PLAYING       = 0x0230
-const M_VID_FPS_NUM   = 0x0238
-const M_VID_FPS_DEN   = 0x0240
-const M_VID_INT_QPC   = 0x0248
-const M_VID_NEXT_QPC  = 0x0250
-const M_VID_STRIDE    = 0x0258
-const M_VID_FRAMES    = 0x0260
-const M_VID_PTS_MS    = 0x0268
-const M_VID_EOF       = 0x0270
+const M_VID_INT_QPC   = 0x0238   // nominal frame interval
+const M_VID_NEXT_QPC  = 0x0240   // when the next frame is due
+const M_VID_FRAMES    = 0x0248
+const M_VID_PTS       = 0x0250   // time stamp of the current frame (100 ns units)
+const M_VID_EOF       = 0x0258
+const M_VID_DECODE_US = 0x0260
+const M_VID_IS_NV12   = 0x0268
+const M_NV12_Y_PTR    = 0x0270
+const M_NV12_UV_PTR   = 0x0278
+const M_NV12_STRIDE   = 0x0280
+const M_YUV_SET       = 0x0288   // colour conversion: 0 = BT.709, 1 = BT.601, + 2 = full range
+const C_MF_READER     = 0x0290
+const C_CUR_SAMPLE    = 0x0298   // frame shown from a locked Media Foundation buffer
+const C_CUR_BUF       = 0x02A0
+const M_STAGING       = 0x02A8   // 2 x {ID3D11Texture2D*, width, height}: CPU-readable frames
+const M_MAPPED        = 0x02D8   // staging texture shown now (1 or 2, 0 = none)
+const M_QUEUED        = 0x02E0   // next frame: 0 = none, 1/2 = in that staging texture, 3 = sample, 4 = end
+const C_QUEUED_SAMPLE = 0x02E8
+const M_QUEUED_PTS    = 0x02F0
+const M_FMT_W         = 0x02F8   // format of the queued frame (becomes current together with it)
+const M_FMT_H         = 0x0300
+const M_FMT_STRIDE    = 0x0308
+const M_FMT_YUV       = 0x0310
 
 // --- Camera / Interactive State ---
-const V_ZOOM_FP       = 0x0280
-const V_OX_FP         = 0x0288
-const V_OY_FP         = 0x0290
-const V_DRAGGING      = 0x0298
-const V_DRAG_X        = 0x02A0
-const V_DRAG_Y        = 0x02A8
-const V_MODE          = 0x02B0
-const V_AUTO_FIT      = 0x02B8
-const M_VID_IS_NV12   = 0x02C0
-const M_NV12_Y_PTR    = 0x02C8
-const M_NV12_UV_PTR   = 0x02D0
-const M_NV12_STRIDE   = 0x02D8
-const M_VID_DECODE_US = 0x02E0
+const V_ZOOM_FP       = 0x0480
+const V_OX_FP         = 0x0488
+const V_OY_FP         = 0x0490
+const V_DRAGGING      = 0x0498
+const V_DRAG_X        = 0x04A0
+const V_DRAG_Y        = 0x04A8
+const V_MODE          = 0x04B0
+const V_AUTO_FIT      = 0x04B8
+const V_LOOP          = 0x04C0   // 1 = videos start over by themselves
+const V_WHEEL         = 0x04C8   // wheel travel short of a full notch
 const V_HUD_H         = 28
 
-// --- Dynamically Loaded Win32 / COM Function Pointers ---
-const FP_REGCLASS     = 0x0300
-const FP_CREATEWIN    = 0x0308
-const FP_SHOWWIN      = 0x0310
-const FP_UPDATEWIN    = 0x0318
-const FP_DEFWNDPROC   = 0x0320
-const FP_PEEKMSG      = 0x0328
-const FP_TRANSMSG     = 0x0330
-const FP_DISPATCHMSG  = 0x0338
-const FP_POSTQUIT     = 0x0340
-const FP_BEGINPAINT   = 0x0348
-const FP_ENDPAINT     = 0x0350
-const FP_GETDC        = 0x0358
-const FP_RELEASEDC    = 0x0360
-const FP_INVALRECT    = 0x0368
-const FP_LOADCURSOR   = 0x0370
-const FP_SETWINTEXT   = 0x0378
-const FP_GETCLIRECT   = 0x0380
-const FP_DESTROYWIN   = 0x0388
-const FP_SCRTOCLI     = 0x0390
-const FP_SETCAPTURE   = 0x0398
-const FP_RELCAPTURE   = 0x03A0
+// --- Win32 Function Pointers: one run of slots per name list below ---
+const FP_KERNEL32     = 0x0500
+const FP_GETMODHANDLE = 0x0500
+const FP_SLEEP        = 0x0508
+const FP_GETFILESIZE  = 0x0510
+const FP_CREATEFILE   = 0x0518
+const FP_GETCMDLINE   = 0x0520
+const FP_ANSITOWIDE   = 0x0528
+const FP_WIDETOANSI   = 0x0530
+const FP_CREATETIMER  = 0x0538
+const FP_SETTIMER     = 0x0540
+const FP_LOADLIBEX    = 0x0548
 
-const FP_CREATECDC    = 0x03A8
-const FP_DELETEDC     = 0x03B0
-const FP_CREATEDIB    = 0x03B8
-const FP_SELECTOBJ    = 0x03C0
-const FP_DELETEOBJ    = 0x03C8
-const FP_BITBLT       = 0x03D0
+const FP_USER32       = 0x0558
+const FP_REGCLASS     = 0x0558
+const FP_CREATEWIN    = 0x0560
+const FP_SHOWWIN      = 0x0568
+const FP_UPDATEWIN    = 0x0570
+const FP_DEFWNDPROC   = 0x0578
+const FP_PEEKMSG      = 0x0580
+const FP_TRANSMSG     = 0x0588
+const FP_DISPATCHMSG  = 0x0590
+const FP_POSTQUIT     = 0x0598
+const FP_BEGINPAINT   = 0x05A0
+const FP_ENDPAINT     = 0x05A8
+const FP_GETDC        = 0x05B0
+const FP_LOADCURSOR   = 0x05B8
+const FP_SETWINTEXT   = 0x05C0
+const FP_GETCLIRECT   = 0x05C8
+const FP_DESTROYWIN   = 0x05D0
+const FP_SCRTOCLI     = 0x05D8
+const FP_SETCAPTURE   = 0x05E0
+const FP_RELCAPTURE   = 0x05E8
+const FP_MSGWAIT      = 0x05F0
+const FP_DPIAWARE     = 0x05F8
 
-const FP_GETOPENFILE  = 0x03D8
-const FP_DRAGACCEPT   = 0x03E0
-const FP_DRAGQUERY    = 0x03E8
-const FP_DRAGFINISH   = 0x03F0
+const FP_GDI32        = 0x0600
+const FP_CREATECDC    = 0x0600
+const FP_DELETEDC     = 0x0608
+const FP_CREATEDIB    = 0x0610
+const FP_SELECTOBJ    = 0x0618
+const FP_DELETEOBJ    = 0x0620
+const FP_BITBLT       = 0x0628
+const FP_GDIFLUSH     = 0x0630
 
-const FP_COINITEX     = 0x03F8
-const FP_COCREATEINST = 0x0400
-const FP_COUNINIT     = 0x0408
+const FP_SHELL32      = 0x0638
+const FP_DRAGQUERY    = 0x0638
+const FP_DRAGFINISH   = 0x0640
 
-const FP_MFSTARTUP    = 0x0410
-const FP_MFSHUTDOWN   = 0x0418
-const FP_MFCREATEATTR = 0x0420
-const FP_MFCREATETYPE = 0x0428
-const FP_MFCREATESR   = 0x0430
+const FP_GETOPENFILE  = 0x0658
 
-const FP_GETMODHANDLE = 0x0438
-const FP_SLEEP        = 0x0440
-const FP_GETFILESIZE  = 0x0448
-const FP_MFCREATEDXGI = 0x0450
-const FP_D3D11CREATE  = 0x0458
-const FP_TIMEBEGIN    = 0x0460
-const FP_TIMEEND      = 0x0468
+const FP_OLE32        = 0x0668
+const FP_COINITEX     = 0x0668
+const FP_COCREATEINST = 0x0670
+const FP_COUNINIT     = 0x0678
 
-// --- COM Persistent Handles & Scratch Out-Params ---
-const C_COM_INIT      = 0x0480
-const C_WIC_FAC       = 0x0488
-const C_MF_INIT       = 0x0490
-const C_MF_READER     = 0x0498
-const C_TMP0          = 0x04A0
-const C_TMP1          = 0x04A8
-const C_TMP2          = 0x04B0
-const C_TMP3          = 0x04B8
-const C_TMP4          = 0x04C0
-const C_TMP5          = 0x04C8
-const C_TMP6          = 0x04D0
-const C_TMP7          = 0x04D8
-const C_OFN_LOADED    = 0x04E0
-const C_D3D_DEV       = 0x04E8
-const C_D3D_CTX       = 0x04F0
-const C_DXGI_MAN      = 0x04F8
-const C_DXGI_TOKEN    = 0x01B8
-const C_CUR_SAMPLE    = 0x01C0
-const C_CUR_BUF       = 0x01C8
-const C_WINMM_ON      = 0x01D0
+const FP_MFPLAT       = 0x0688
+const FP_MFSTARTUP    = 0x0688
+const FP_MFSHUTDOWN   = 0x0690
+const FP_MFCREATEATTR = 0x0698
+const FP_MFCREATETYPE = 0x06A0
+const FP_MFCREATEDXGI = 0x06A8
+
+const FP_MFCREATESR   = 0x06B8
+const FP_D3D11CREATE  = 0x06C8
+
+const FP_WINMM        = 0x06D8
+const FP_TIMEBEGIN    = 0x06D8
+const FP_TIMEEND      = 0x06E0
+
+// --- COM Objects That Live as Long as the Process & Scratch Out-Params ---
+const C_COM_INIT      = 0x0700   // 1 = CoInitializeEx succeeded, 2 = COM was already set up differently
+const C_WIC_FAC       = 0x0708
+const C_MF_INIT       = 0x0710
+const C_D3D_DEV       = 0x0718
+const C_D3D_CTX       = 0x0720
+const C_DXGI_MAN      = 0x0728
+const C_DXGI_TOKEN    = 0x0730
+const C_TMP0          = 0x0740
+const C_TMP1          = 0x0748
+const C_TMP2          = 0x0750
+const C_TMP3          = 0x0758
+const C_TMP4          = 0x0760
+const C_TMP5          = 0x0768
+const C_TMP6          = 0x0770
+const C_TMP7          = 0x0778
+const T_TYPE          = 0x0780   // video_refresh_format only
+const T_VALUE         = 0x0788
+const T_AREA          = 0x0790   // MFVideoArea (16 bytes)
 
 // --- Dedicated Argument Buffers (Main vs WndProc Re-entrancy Safe) ---
-const ARG_MAIN        = 0x0500
-const ARG_WND         = 0x0580
+const ARG_MAIN        = 0x0800
+const ARG_WND         = 0x0880
 
-// --- Win32 Struct Buffers ---
-const STRUCT_WNDCLASS = 0x0600
-const STRUCT_MSG      = 0x0680
-const STRUCT_PAINT    = 0x0700
-const STRUCT_RECT     = 0x0780
-const STRUCT_POINT    = 0x07A0
-const STRUCT_BMI      = 0x0800
-const STRUCT_OFN      = 0x0880
-const STRUCT_PROPVAR  = 0x0940
-const QOI_INDEX       = 0x0A00
-const QOI_ALPHA       = 0x0B00
-const QOI_A11         = 0x0B08
-const QOI_CUR_PX      = 0x0B10
+// --- Win32 & D3D11 Struct Buffers ---
+const STRUCT_WNDCLASS = 0x0900
+const STRUCT_MSG      = 0x0980
+const STRUCT_PAINT    = 0x09C0
+const STRUCT_RECT     = 0x0A40
+const STRUCT_POINT    = 0x0A50
+const STRUCT_BMI      = 0x0A80
+const STRUCT_OFN      = 0x0AC0
+const STRUCT_PROPVAR  = 0x0B80
+const STRUCT_MAPPED   = 0x0BA0
+const STRUCT_TEXDESC  = 0x0BC0
+
+// --- Text, Path & Scratch Buffers ---
 const HUD_TEXT_BUF    = 0x0C00
-const TITLE_BUF       = 0x0E00
-
-// --- Path & Scratch Buffers ---
-const PATH_ANSI       = 0x1000
-const PATH_WIDE       = 0x1400
-const OFN_FILE_BUF    = 0x1C00
-const CLI_TMP         = 0x2000
+const PATH_ANSI       = 0x1000   // current file for the HUD & console, 1 KB
+const PATH_WIDE       = 0x1400   // file being loaded (UTF-16), 2 KB
+const PATH_PICKED     = 0x1C00   // from the dialog, a drop or the command line (UTF-16), 2 KB
+const PATH_CHARS      = 1020
+const PATH_BYTES      = 2040
 const FILE_HDR_BUF    = 0x2400
+const CLI_TMP         = 0x5800   // 2 KB
+const TITLE_BUF       = 0x6000   // window title (UTF-16), 1 KB
 
 // --- Win32 Message & Key Constants ---
 const WM_DESTROY      = 0x0002
 const WM_SIZE         = 0x0005
 const WM_PAINT        = 0x000F
+const WM_QUIT         = 0x0012
 const WM_ERASEBKGND   = 0x0014
 const WM_KEYDOWN      = 0x0100
 const WM_MOUSEMOVE    = 0x0200
@@ -183,77 +225,37 @@ const VK_SUBTRACT     = 0x6D
 const VK_OEM_PLUS     = 0xBB
 const VK_OEM_MINUS    = 0xBD
 
-// --- DLL & Function Name Strings ---
+// --- DLLs & Their Functions (names in slot order, an empty name ends the list) ---
 data DLL_KERNEL32     = "kernel32.dll"
+data FNS_KERNEL32     = "GetModuleHandleW\0Sleep\0GetFileSizeEx\0CreateFileW\0GetCommandLineW\0MultiByteToWideChar\0WideCharToMultiByte\0CreateWaitableTimerExW\0SetWaitableTimer\0LoadLibraryExA\0"
 data DLL_USER32       = "user32.dll"
+data FNS_USER32       = "RegisterClassExW\0CreateWindowExW\0ShowWindow\0UpdateWindow\0DefWindowProcW\0PeekMessageW\0TranslateMessage\0DispatchMessageW\0PostQuitMessage\0BeginPaint\0EndPaint\0GetDC\0LoadCursorW\0SetWindowTextW\0GetClientRect\0DestroyWindow\0ScreenToClient\0SetCapture\0ReleaseCapture\0MsgWaitForMultipleObjectsEx\0SetProcessDPIAware\0"
 data DLL_GDI32        = "gdi32.dll"
+data FNS_GDI32        = "CreateCompatibleDC\0DeleteDC\0CreateDIBSection\0SelectObject\0DeleteObject\0BitBlt\0GdiFlush\0"
 data DLL_SHELL32      = "shell32.dll"
+data FNS_SHELL32      = "DragQueryFileW\0DragFinish\0"
 data DLL_COMDLG32     = "comdlg32.dll"
+data FNS_COMDLG32     = "GetOpenFileNameW\0"
 data DLL_OLE32        = "ole32.dll"
+data FNS_OLE32        = "CoInitializeEx\0CoCreateInstance\0CoUninitialize\0"
 data DLL_MFPLAT       = "mfplat.dll"
+data FNS_MFPLAT       = "MFStartup\0MFShutdown\0MFCreateAttributes\0MFCreateMediaType\0MFCreateDXGIDeviceManager\0"
 data DLL_MFREADWRITE  = "mfreadwrite.dll"
+data FNS_MFREADWRITE  = "MFCreateSourceReaderFromURL\0"
 data DLL_D3D11        = "d3d11.dll"
+data FNS_D3D11        = "D3D11CreateDevice\0"
 data DLL_WINMM        = "winmm.dll"
-
-data FN_GETMODHANDLE  = "GetModuleHandleA"
-data FN_SLEEP         = "Sleep"
-data FN_GETFILESIZE   = "GetFileSizeEx"
-
-data FN_REGCLASS      = "RegisterClassExA"
-data FN_CREATEWIN     = "CreateWindowExA"
-data FN_SHOWWIN       = "ShowWindow"
-data FN_UPDATEWIN     = "UpdateWindow"
-data FN_DEFWNDPROC    = "DefWindowProcA"
-data FN_PEEKMSG       = "PeekMessageA"
-data FN_TRANSMSG      = "TranslateMessage"
-data FN_DISPATCHMSG   = "DispatchMessageA"
-data FN_POSTQUIT      = "PostQuitMessage"
-data FN_BEGINPAINT    = "BeginPaint"
-data FN_ENDPAINT      = "EndPaint"
-data FN_GETDC         = "GetDC"
-data FN_RELEASEDC     = "ReleaseDC"
-data FN_INVALRECT     = "InvalidateRect"
-data FN_LOADCURSOR    = "LoadCursorA"
-data FN_SETWINTEXT    = "SetWindowTextA"
-data FN_GETCLIRECT    = "GetClientRect"
-data FN_DESTROYWIN    = "DestroyWindow"
-data FN_SCRTOCLI      = "ScreenToClient"
-data FN_SETCAPTURE    = "SetCapture"
-data FN_RELCAPTURE    = "ReleaseCapture"
-
-data FN_CREATECDC     = "CreateCompatibleDC"
-data FN_DELETEDC      = "DeleteDC"
-data FN_CREATEDIB     = "CreateDIBSection"
-data FN_SELECTOBJ     = "SelectObject"
-data FN_DELETEOBJ     = "DeleteObject"
-data FN_BITBLT        = "BitBlt"
-
-data FN_GETOPENFILE   = "GetOpenFileNameA"
-data FN_DRAGACCEPT    = "DragAcceptFiles"
-data FN_DRAGQUERY     = "DragQueryFileA"
-data FN_DRAGFINISH    = "DragFinish"
-
-data FN_COINITEX      = "CoInitializeEx"
-data FN_COCREATEINST  = "CoCreateInstance"
-data FN_COUNINIT      = "CoUninitialize"
-
-data FN_MFSTARTUP     = "MFStartup"
-data FN_MFSHUTDOWN    = "MFShutdown"
-data FN_MFCREATEATTR  = "MFCreateAttributes"
-data FN_MFCREATETYPE  = "MFCreateMediaType"
-data FN_MFCREATESR    = "MFCreateSourceReaderFromURL"
-data FN_MFCREATEDXGI  = "MFCreateDXGIDeviceManager"
-data FN_D3D11CREATE   = "D3D11CreateDevice"
-data FN_TIMEBEGIN     = "timeBeginPeriod"
-data FN_TIMEEND       = "timeEndPeriod"
+data FNS_WINMM        = "timeBeginPeriod\0timeEndPeriod\0"
 
 data WND_CLASS_NAME   = "StoneViewWndClass"
 data WND_DEF_TITLE    = "Stone-View (100% Pure Stone)  [O: Open | Drag&Drop | Wheel: Zoom | H: HUD]"
 data OFN_TITLE_STR    = "Open Picture or Video - Stone-View"
+data OFN_FILTER_STR   = "Media Files\0*.bmp;*.ppm;*.qoi;*.png;*.jpg;*.jpeg;*.gif;*.webp;*.tif;*.mp4;*.mkv;*.mov;*.avi;*.wmv\0All Files\0*.*\0"
 
-// Double-null-terminated Win32 file filter:
-// "Media Files\0*.bmp;*.ppm;*.qoi;*.png;*.jpg;*.jpeg;*.gif;*.webp;*.tif;*.mp4;*.mkv;*.mov;*.avi;*.wmv\0All Files\0*.*\0\0"
-bytes OFN_FILTER_BYTES = 0x4D,0x65,0x64,0x69,0x61,0x20,0x46,0x69,0x6C,0x65,0x73,0x00, 0x2A,0x2E,0x62,0x6D,0x70,0x3B,0x2A,0x2E,0x70,0x70,0x6D,0x3B,0x2A,0x2E,0x71,0x6F,0x69,0x3B,0x2A,0x2E,0x70,0x6E,0x67,0x3B,0x2A,0x2E,0x6A,0x70,0x67,0x3B,0x2A,0x2E,0x6A,0x70,0x65,0x67,0x3B,0x2A,0x2E,0x67,0x69,0x66,0x3B,0x2A,0x2E,0x77,0x65,0x62,0x70,0x3B,0x2A,0x2E,0x74,0x69,0x66,0x3B,0x2A,0x2E,0x6D,0x70,0x34,0x3B,0x2A,0x2E,0x6D,0x6B,0x76,0x3B,0x2A,0x2E,0x6D,0x6F,0x76,0x3B,0x2A,0x2E,0x61,0x76,0x69,0x3B,0x2A,0x2E,0x77,0x6D,0x76,0x00, 0x41,0x6C,0x6C,0x20,0x46,0x69,0x6C,0x65,0x73,0x00, 0x2A,0x2E,0x2A,0x00, 0x00
+// The same texts in UTF-16, widened once when they are first needed
+const W_CLASS_NAME    = 0x6400
+const W_OFN_TITLE     = 0x6440
+const W_OFN_FILTER    = 0x64A0   // ..0x65C0
 
 // --- Core Utility Helpers ---
 
@@ -292,8 +294,8 @@ win_alloc:
     push r3
     mov r1, r0
     set r0, 0
-    set r2, 0x3000         // MEM_COMMIT | MEM_RESERVE
-    set r3, 0x04           // PAGE_READWRITE
+    set r2, 0x3000             // MEM_COMMIT | MEM_RESERVE
+    set r3, 0x04               // PAGE_READWRITE
     sys 7
     pop r3
     pop r2
@@ -307,7 +309,7 @@ win_free:
     push r1
     push r2
     set r1, 0
-    set r2, 0x8000         // MEM_RELEASE
+    set r2, 0x8000             // MEM_RELEASE
     sys 8
     pop r2
     pop r1
@@ -319,275 +321,199 @@ ensure_media_pixels:
     push r1
     load r1, [M_PIX_CAP]
     cmp r0, r1
-    jbe emp_reuse
-    // Free old allocation
+    ja emp_grow
+    load r0, [M_PIXELS]
+    pop r1
+    ret
+emp_grow:
     push r0
     load r0, [M_PIXELS]
     call win_free
-    pop r0
-    // Round up to at least 64-byte multiple + 64 bytes padding for safe SSE2 tail
-    add r0, 127
-    and r0, -64
-    push r0
-    call win_alloc
     pop r1
+    store [M_PIXELS], 0
+    store [M_PIX_CAP], 0
+    add r1, 127                // decoders may write one vector past the last pixel
+    and r1, -64
+    mov r0, r1
+    call win_alloc
     cmp r0, 0
     je emp_fail
     store [M_PIXELS], r0
-    store [M_PIX_CAP], r1
-    pop r1
-    ret
-emp_reuse:
-    load r0, [M_PIXELS]
-    pop r1
-    ret
+    sub r1, 64
+    store [M_PIX_CAP], r1      // the padding does not count
 emp_fail:
-    set r0, 0
-    store [M_PIXELS], r0
-    store [M_PIX_CAP], r0
     pop r1
     ret
 
-// load_proc(r0 = hMod, r1 = proc_name_ram, r2 = dest_slot_ram)
-load_proc:
-    push r0
+// load_procs(r0 = DLL name, r1 = name list, r2 = first FP_ slot) -> r0 = 1 if every function was found
+load_procs:
     push r1
     push r2
-    ptr r1, [r1]
-    sys 10
-    pop r2
-    store [r2], r0
-    pop r1
-    pop r0
-    ret
-
-// win32_init_core() -> loads KERNEL32/USER32/GDI32/SHELL32 procs (< 0.5 ms!)
-win32_init_core:
+    push r3
     push r4
     push r5
-
-    // KERNEL32 extra procs
-    ptr r0, [DLL_KERNEL32]
-    sys 9
-    mov r4, r0
-    set r1, FN_GETMODHANDLE
-    set r2, FP_GETMODHANDLE
-    call load_proc
-    mov r0, r4
-    set r1, FN_SLEEP
-    set r2, FP_SLEEP
-    call load_proc
-    mov r0, r4
-    set r1, FN_GETFILESIZE
-    set r2, FP_GETFILESIZE
-    call load_proc
-
-    // GetModuleHandleA(NULL) -> S_HINST
-    set r0, 0
-    load r7, [FP_GETMODHANDLE]
-    callwin r7
-    store [S_HINST], r0
-
-    // USER32.dll
-    ptr r0, [DLL_USER32]
-    sys 9
-    mov r4, r0
-    set r1, FN_REGCLASS
-    set r2, FP_REGCLASS
-    call load_proc
-    mov r0, r4
-    set r1, FN_CREATEWIN
-    set r2, FP_CREATEWIN
-    call load_proc
-    mov r0, r4
-    set r1, FN_SHOWWIN
-    set r2, FP_SHOWWIN
-    call load_proc
-    mov r0, r4
-    set r1, FN_UPDATEWIN
-    set r2, FP_UPDATEWIN
-    call load_proc
-    mov r0, r4
-    set r1, FN_DEFWNDPROC
-    set r2, FP_DEFWNDPROC
-    call load_proc
-    mov r0, r4
-    set r1, FN_PEEKMSG
-    set r2, FP_PEEKMSG
-    call load_proc
-    mov r0, r4
-    set r1, FN_TRANSMSG
-    set r2, FP_TRANSMSG
-    call load_proc
-    mov r0, r4
-    set r1, FN_DISPATCHMSG
-    set r2, FP_DISPATCHMSG
-    call load_proc
-    mov r0, r4
-    set r1, FN_POSTQUIT
-    set r2, FP_POSTQUIT
-    call load_proc
-    mov r0, r4
-    set r1, FN_BEGINPAINT
-    set r2, FP_BEGINPAINT
-    call load_proc
-    mov r0, r4
-    set r1, FN_ENDPAINT
-    set r2, FP_ENDPAINT
-    call load_proc
-    mov r0, r4
-    set r1, FN_GETDC
-    set r2, FP_GETDC
-    call load_proc
-    mov r0, r4
-    set r1, FN_RELEASEDC
-    set r2, FP_RELEASEDC
-    call load_proc
-    mov r0, r4
-    set r1, FN_INVALRECT
-    set r2, FP_INVALRECT
-    call load_proc
-    mov r0, r4
-    set r1, FN_LOADCURSOR
-    set r2, FP_LOADCURSOR
-    call load_proc
-    mov r0, r4
-    set r1, FN_SETWINTEXT
-    set r2, FP_SETWINTEXT
-    call load_proc
-    mov r0, r4
-    set r1, FN_GETCLIRECT
-    set r2, FP_GETCLIRECT
-    call load_proc
-    mov r0, r4
-    set r1, FN_DESTROYWIN
-    set r2, FP_DESTROYWIN
-    call load_proc
-    mov r0, r4
-    set r1, FN_SCRTOCLI
-    set r2, FP_SCRTOCLI
-    call load_proc
-    mov r0, r4
-    set r1, FN_SETCAPTURE
-    set r2, FP_SETCAPTURE
-    call load_proc
-    mov r0, r4
-    set r1, FN_RELCAPTURE
-    set r2, FP_RELCAPTURE
-    call load_proc
-
-    // GDI32.dll
-    ptr r0, [DLL_GDI32]
-    sys 9
-    mov r4, r0
-    set r1, FN_CREATECDC
-    set r2, FP_CREATECDC
-    call load_proc
-    mov r0, r4
-    set r1, FN_DELETEDC
-    set r2, FP_DELETEDC
-    call load_proc
-    mov r0, r4
-    set r1, FN_CREATEDIB
-    set r2, FP_CREATEDIB
-    call load_proc
-    mov r0, r4
-    set r1, FN_SELECTOBJ
-    set r2, FP_SELECTOBJ
-    call load_proc
-    mov r0, r4
-    set r1, FN_DELETEOBJ
-    set r2, FP_DELETEOBJ
-    call load_proc
-    mov r0, r4
-    set r1, FN_BITBLT
-    set r2, FP_BITBLT
-    call load_proc
-
-    // SHELL32.dll (Drag & Drop)
-    ptr r0, [DLL_SHELL32]
-    sys 9
-    mov r4, r0
-    set r1, FN_DRAGACCEPT
-    set r2, FP_DRAGACCEPT
-    call load_proc
-    mov r0, r4
-    set r1, FN_DRAGQUERY
-    set r2, FP_DRAGQUERY
-    call load_proc
-    mov r0, r4
-    set r1, FN_DRAGFINISH
-    set r2, FP_DRAGFINISH
-    call load_proc
-
-    // WINMM.dll (1ms Windows timer precision — eliminates 15.6ms Sleep(1) throttle!)
-    ptr r0, [DLL_WINMM]
-    sys 9
+    mov r3, r1                 // r3 = current name
+    ptr r0, [r0]
+    load r4, [FP_LOADLIBEX]
+    cmp r4, 0
+    je lps_plain
+    push r2
+    set r1, 0
+    set r2, 0x800              // LOAD_LIBRARY_SEARCH_SYSTEM32: never a DLL planted next to the program
+    callwin r4
+    pop r2
+    jmp lps_loaded
+lps_plain:
+    sys 9                      // LoadLibraryA: kernel32.dll itself, which is always loaded already
+lps_loaded:
+    mov r4, r0                 // r4 = module
+    set r5, 0                  // r5 = missing functions
     cmp r0, 0
-    je wic_no_mm
-    mov r4, r0
-    set r1, FN_TIMEBEGIN
-    set r2, FP_TIMEBEGIN
-    call load_proc
+    jne lps_name
+    inc r5
+lps_name:
+    loadb r0, [r3]
+    cmp r0, 0
+    je lps_done
+    set r0, 0
+    cmp r4, 0
+    je lps_store
     mov r0, r4
-    set r1, FN_TIMEEND
-    set r2, FP_TIMEEND
-    call load_proc
-    load r7, [FP_TIMEBEGIN]
-    cmp r7, 0
-    je wic_no_mm
+    ptr r1, [r3]
+    sys 10                     // GetProcAddress
+lps_store:
+    store [r2], r0
+    add r2, 8
+    cmp r0, 0
+    jne lps_skip
+    inc r5
+lps_skip:
+    loadb r0, [r3]
+    inc r3
+    cmp r0, 0
+    jne lps_skip
+    jmp lps_name
+lps_done:
+    set r0, 0
+    cmp r5, 0
+    jne lps_ret
     set r0, 1
-    callwin r7
-    set r0, 1
-    store [C_WINMM_ON], r0
-wic_no_mm:
-
+lps_ret:
     pop r5
     pop r4
+    pop r3
+    pop r2
+    pop r1
+    ret
+
+// win32_init_core() -> r0 = 1 ok, 0 = this Windows lacks something the viewer cannot do without
+win32_init_core:
+    push r1
+    push r2
+    cpuid [C_TMP0], 1
+    loadd r0, [C_TMP0 + 8]
+    shr r0, 9                  // ECX bit 9 = SSSE3 (pshufb)
+    and r0, 1
+    store [S_HAS_SSSE3], r0
+
+    set r0, DLL_KERNEL32
+    set r1, FNS_KERNEL32
+    set r2, FP_KERNEL32
+    call load_procs            // the timer functions may be missing: see timer_init
+    load r0, [FP_GETMODHANDLE]
+    cmp r0, 0
+    je wic_ret
+    mov r2, r0
+    set r0, 0
+    callwin r2                 // GetModuleHandleW(NULL)
+    store [S_HINST], r0
+
+    set r0, DLL_USER32
+    set r1, FNS_USER32
+    set r2, FP_USER32
+    call load_procs
+    cmp r0, 0
+    je wic_ret
+    set r0, DLL_GDI32
+    set r1, FNS_GDI32
+    set r2, FP_GDI32
+    call load_procs
+wic_ret:
+    pop r2
+    pop r1
+    ret
+
+// timer_init(): frame pacing for videos. Prefers a high-resolution waitable timer; only a Windows
+// without one (before 10 1803) gets the system-wide 1 ms period, and only from the first video on.
+timer_init:
+    load r0, [S_TIMER]
+    load r1, [S_PERIOD_ON]
+    or r0, r1
+    jne ti_done
+    load r7, [FP_CREATETIMER]
+    cmp r7, 0
+    je ti_period
+    set r0, 0
+    set r1, 0
+    set r2, 2                  // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    set r3, 0x1F0003           // TIMER_ALL_ACCESS
+    callwin r7
+    store [S_TIMER], r0
+    cmp r0, 0
+    jne ti_done
+ti_period:
+    set r0, DLL_WINMM
+    set r1, FNS_WINMM
+    set r2, FP_WINMM
+    call load_procs
+    cmp r0, 0
+    je ti_done
+    load r7, [FP_TIMEBEGIN]
+    set r0, 1
+    callwin r7
+    store [S_PERIOD_ON], 1
+ti_done:
     ret
 
 // --- DIBSection Surface Manager (Zero-Copy Top-Down 32-bit BGRA Backbuffer) ---
 
-// dib_destroy()
+// dib_destroy()                                                     clobbers r0, r1, r7
 dib_destroy:
-    push r4
     load r0, [S_DIBBMP]
     cmp r0, 0
-    je dd_no_bmp
-    load r0, [S_MEMDC]
+    je dd_done
     load r1, [S_DIBOLD]
     cmp r1, 0
-    je dd_del_bmp
+    je dd_delete
+    load r0, [S_MEMDC]
     load r7, [FP_SELECTOBJ]
     callwin r7
-dd_del_bmp:
+dd_delete:
     load r0, [S_DIBBMP]
     load r7, [FP_DELETEOBJ]
     callwin r7
-    set r0, 0
-    store [S_DIBBMP], r0
-    store [S_DIBOLD], r0
-    store [S_DIBBITS], r0
-    store [S_DIB_W], r0
-    store [S_DIB_H], r0
-dd_no_bmp:
-    pop r4
+    store [S_DIBBMP], 0
+    store [S_DIBOLD], 0
+    store [S_DIBBITS], 0
+    store [S_DIB_W], 0
+    store [S_DIB_H], 0
+dd_done:
     ret
 
-// dib_ensure(r0 = w, r1 = h) -> ensures S_MEMDC + S_DIBBMP + S_DIBBITS match (w, h)
+// dib_ensure(r0 = w, r1 = h) -> S_MEMDC + S_DIBBMP + S_DIBBITS match (w, h); S_DIBBITS = 0 on failure
 dib_ensure:
     push r4
     push r5
-    cmp r0, 16
-    jge de_wok
-    set r0, 16
-de_wok:
-    cmp r1, 16
-    jge de_hok
-    set r1, 16
-de_hok:
     mov r4, r0
     mov r5, r1
+    set r2, 16
+    cmp r4, r2
+    cmovl r4, r2
+    cmp r5, r2
+    cmovl r5, r2
+    set r2, 65535              // what the renderer's column table holds
+    cmp r4, r2
+    cmovg r4, r2
     load r2, [S_DIB_W]
     cmp r2, r4
     jne de_rebuild
@@ -596,59 +522,50 @@ de_hok:
     jne de_rebuild
     load r2, [S_DIBBITS]
     cmp r2, 0
-    jne de_ok
+    jne de_done
 
 de_rebuild:
     call dib_destroy
-    // Create S_MEMDC if not created yet
     load r0, [S_MEMDC]
     cmp r0, 0
     jne de_have_dc
-    set r0, 0              // compatible with screen
     load r7, [FP_CREATECDC]
-    callwin r7
+    callwin r7                 // compatible with the screen (r0 = 0)
     store [S_MEMDC], r0
+    cmp r0, 0
+    je de_done
 de_have_dc:
-    // Zero 48 bytes at STRUCT_BMI
-    set r0, STRUCT_BMI
+    set r0, STRUCT_BMI         // BITMAPINFOHEADER: 32-bit BI_RGB, negative height = top-down
     set r1, 0
     set r2, 48
     fillb r0, r1, r2
-
-    // Fill BITMAPINFOHEADER
-    set r0, 40
-    stored [STRUCT_BMI + 0], r0
-    stored [STRUCT_BMI + 4], r4     // biWidth
+    stored [STRUCT_BMI + 0], 40
+    stored [STRUCT_BMI + 4], r4
     mov r0, r5
-    neg r0                          // biHeight = -h (TOP-DOWN 32-bit BGRA!)
+    neg r0
     stored [STRUCT_BMI + 8], r0
-    set r0, 1
-    storew [STRUCT_BMI + 12], r0    // biPlanes = 1
-    set r0, 32
-    storew [STRUCT_BMI + 14], r0    // biBitCount = 32
-    set r0, 0
-    stored [STRUCT_BMI + 16], r0    // BI_RGB = 0
+    storew [STRUCT_BMI + 12], 1
+    storew [STRUCT_BMI + 14], 32
 
-    // CreateDIBSection(S_MEMDC, &STRUCT_BMI, DIB_RGB_COLORS=0, &S_DIBBITS, 0, 0)
+    // CreateDIBSection(S_MEMDC, &STRUCT_BMI, DIB_RGB_COLORS, &S_DIBBITS, NULL, 0)
     load r0, [S_MEMDC]
     store [ARG_MAIN + 0], r0
     ptr r0, [STRUCT_BMI]
     store [ARG_MAIN + 8], r0
-    set r0, 0
-    store [ARG_MAIN + 16], r0
+    store [ARG_MAIN + 16], 0
     ptr r0, [S_DIBBITS]
     store [ARG_MAIN + 24], r0
-    set r0, 0
-    store [ARG_MAIN + 32], r0
-    store [ARG_MAIN + 40], r0
-
+    store [ARG_MAIN + 32], 0
+    store [ARG_MAIN + 40], 0
     load r0, [FP_CREATEDIB]
     set r1, ARG_MAIN
     callwinx r0, r1
     cmp r0, 0
-    je de_ok
+    jne de_created
+    store [S_DIBBITS], 0
+    jmp de_done
+de_created:
     store [S_DIBBMP], r0
-    // SelectObject(S_MEMDC, hBmp)
     mov r1, r0
     load r0, [S_MEMDC]
     load r7, [FP_SELECTOBJ]
@@ -656,117 +573,53 @@ de_have_dc:
     store [S_DIBOLD], r0
     store [S_DIB_W], r4
     store [S_DIB_H], r5
-de_ok:
+de_done:
     pop r5
     pop r4
     ret
 
 // win_present_dc(r0 = hdcDst) -> BitBlt full backbuffer to hdcDst (uses ARG_WND safely!)
 win_present_dc:
-    push r4
-    load r1, [S_MEMDC]
+    load r1, [S_DIBBITS]
     cmp r1, 0
     je wpd_done
-    load r2, [S_DIBBITS]
-    cmp r2, 0
-    je wpd_done
-    store [ARG_WND + 0], r0        // hdcDest
-    set r2, 0
-    store [ARG_WND + 8], r2        // xDest
-    store [ARG_WND + 16], r2       // yDest
-    load r2, [S_DIB_W]
-    store [ARG_WND + 24], r2       // cx
-    load r2, [S_DIB_H]
-    store [ARG_WND + 32], r2       // cy
-    store [ARG_WND + 40], r1       // hdcSrc
-    set r2, 0
-    store [ARG_WND + 48], r2       // xSrc
-    store [ARG_WND + 56], r2       // ySrc
-    set r2, 0x00CC0020             // SRCCOPY
-    store [ARG_WND + 64], r2
+    store [ARG_WND + 0], r0    // hdcDest, x, y
+    store [ARG_WND + 8], 0
+    store [ARG_WND + 16], 0
+    load r1, [S_DIB_W]
+    store [ARG_WND + 24], r1
+    load r1, [S_DIB_H]
+    store [ARG_WND + 32], r1
+    load r1, [S_MEMDC]         // hdcSrc, x, y
+    store [ARG_WND + 40], r1
+    store [ARG_WND + 48], 0
+    store [ARG_WND + 56], 0
+    store [ARG_WND + 64], 0x00CC0020 // SRCCOPY
     load r0, [FP_BITBLT]
     set r1, ARG_WND
     callwinx r0, r1
+    load r7, [FP_GDIFLUSH]     // GDI batches calls: finish before the next frame overwrites the pixels
+    callwin r7
 wpd_done:
-    pop r4
     ret
 
-// win_present_hwnd() -> GetDC -> BitBlt -> ReleaseDC (instant zero-copy blit!)
+// win_present_hwnd() -> shows the backbuffer; the window keeps its DC, so this is one BitBlt
 win_present_hwnd:
+    load r0, [S_HDC]
+    cmp r0, 0
+    jne win_present_dc
     load r0, [S_HWND]
     cmp r0, 0
     je wph_done
     load r7, [FP_GETDC]
     callwin r7
+    store [S_HDC], r0
     cmp r0, 0
-    je wph_done
-    push r0
-    call win_present_dc
-    pop r1
-    load r0, [S_HWND]
-    load r7, [FP_RELEASEDC]
-    callwin r7
+    jne win_present_dc
 wph_done:
     ret
 
-// --- Open File Dialog (Lazy-loads comdlg32.dll on first press of O!) ---
-// open_file_dialog() -> r0 = 1 if user picked file (copied into PATH_ANSI), 0 if cancelled
-open_file_dialog:
-    push r4
-    load r0, [C_OFN_LOADED]
-    cmp r0, 0
-    jne ofd_ready
-    ptr r0, [DLL_COMDLG32]
-    sys 9
-    cmp r0, 0
-    je ofd_cancel
-    set r1, FN_GETOPENFILE
-    set r2, FP_GETOPENFILE
-    call load_proc
-    set r0, 1
-    store [C_OFN_LOADED], r0
-ofd_ready:
-    // Zero STRUCT_OFN (160B) and OFN_FILE_BUF[0]
-    set r0, STRUCT_OFN
-    set r1, 0
-    set r2, 160
-    fillb r0, r1, r2
-    storeb [OFN_FILE_BUF], r1
-
-    set r0, 152
-    stored [STRUCT_OFN + 0], r0
-    load r0, [S_HWND]
-    store [STRUCT_OFN + 8], r0
-    ptr r0, [OFN_FILTER_BYTES]
-    store [STRUCT_OFN + 24], r0
-    ptr r0, [OFN_FILE_BUF]
-    store [STRUCT_OFN + 48], r0
-    set r0, 1020
-    stored [STRUCT_OFN + 56], r0
-    ptr r0, [OFN_TITLE_STR]
-    store [STRUCT_OFN + 88], r0
-    set r0, 0x00001808             // FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
-    stored [STRUCT_OFN + 96], r0
-
-    ptr r0, [STRUCT_OFN]
-    load r7, [FP_GETOPENFILE]
-    callwin r7
-    cmp r0, 0
-    je ofd_cancel
-
-    // Copy OFN_FILE_BUF -> PATH_ANSI
-    set r0, OFN_FILE_BUF
-    set r1, PATH_ANSI
-    call str_copy
-    set r0, 1
-    pop r4
-    ret
-ofd_cancel:
-    set r0, 0
-    pop r4
-    ret
-
-// --- COM & String Utilities ---
+// --- Text & Path Helpers ---
 
 // str_copy(r0 = src_ram, r1 = dst_ram) -> copies null-terminated string, returns dst end in r1
 str_copy:
@@ -785,88 +638,157 @@ sc_done:
     pop r0
     ret
 
-// ansi_to_wide(r0 = src_ram, r1 = dst_ram) -> UTF-8 / Latin-1 to UTF-16LE for WIC & Media Foundation
-ansi_to_wide:
-    push r0
-    push r1
-    push r2
+// widen(r0 = ASCII src_ram, r1 = dst_ram, r2 = bytes) -> UTF-16, embedded zeros included; r1 = dst end
+widen:
     push r3
-    push r4
-a2w_lp:
-    loadb r2, [r0]
-    cmp r2, 0
-    je a2w_end
-    cmp r2, 0x80
-    jl a2w_ascii
-    // Check 2-byte UTF-8 (110xxxxx 10xxxxxx)
-    mov r3, r2
-    and r3, 0xE0
-    cmp r3, 0xC0
-    jne a2w_chk3
-    loadb r3, [r0 + 1]
-    mov r4, r3
-    and r4, 0xC0
-    cmp r4, 0x80
-    jne a2w_ascii
-    and r2, 0x1F
-    shl r2, 6
-    and r3, 0x3F
-    or r2, r3
-    storew [r1], r2
-    add r0, 2
-    add r1, 2
-    jmp a2w_lp
-a2w_chk3:
-    // Check 3-byte UTF-8 (1110xxxx 10xxxxxx 10xxxxxx) — verify continuation bytes so Latin-1/CP-1252 passes through cleanly!
-    mov r3, r2
-    and r3, 0xF0
-    cmp r3, 0xE0
-    jne a2w_ascii
-    loadb r3, [r0 + 1]
-    mov r4, r3
-    and r4, 0xC0
-    cmp r4, 0x80
-    jne a2w_ascii
-    loadb r4, [r0 + 2]
-    push r4
-    and r4, 0xC0
-    cmp r4, 0x80
-    pop r4
-    jne a2w_ascii
-    and r2, 0x0F
-    shl r2, 12
-    and r3, 0x3F
-    shl r3, 6
-    or r2, r3
-    and r4, 0x3F
-    or r2, r4
-    storew [r1], r2
-    add r0, 3
-    add r1, 2
-    jmp a2w_lp
-a2w_ascii:
-    storew [r1], r2
+wd_lp:
+    loadb r3, [r0]
+    storew [r1], r3
     inc r0
     add r1, 2
-    jmp a2w_lp
-a2w_end:
-    set r2, 0
-    storew [r1], r2
-    pop r4
+    dec r2
+    jne wd_lp
     pop r3
-    pop r2
+    ret
+
+// wide_append(r0 = ASCII src_ram, r1 = dst_ram) -> appends it as UTF-16, r1 = its terminator    clobbers r0, r2
+wide_append:
+    loadb r2, [r0]
+    storew [r1], r2
+    cmp r2, 0
+    je wa_done
+    inc r0
+    add r1, 2
+    jmp wide_append
+wa_done:
+    ret
+
+// wide_basename(r0 = UTF-16 path_ram) -> r0 = what follows its last \ or /                       clobbers r2, r3
+wide_basename:
+    mov r3, r0
+wb_lp:
+    loadw r2, [r3]
+    add r3, 2
+    cmp r2, 0
+    je wb_done
+    cmp r2, '\\'
+    je wb_mark
+    cmp r2, '/'
+    jne wb_lp
+wb_mark:
+    mov r0, r3
+    jmp wb_lp
+wb_done:
+    ret
+
+// path_from_ansi(): PATH_ANSI -> PATH_WIDE, in the code page Windows itself uses for the ANSI name
+path_from_ansi:
+    push r0
+    push r1
+    storew [PATH_WIDE], 0
+    store [ARG_MAIN + 0], 0    // CP_ACP
+    store [ARG_MAIN + 8], 0
+    ptr r0, [PATH_ANSI]
+    store [ARG_MAIN + 16], r0
+    store [ARG_MAIN + 24], -1
+    ptr r0, [PATH_WIDE]
+    store [ARG_MAIN + 32], r0
+    store [ARG_MAIN + 40], PATH_CHARS
+    load r0, [FP_ANSITOWIDE]
+    set r1, ARG_MAIN
+    callwinx r0, r1
+    and r0, 0xFFFFFFFF
+    jne pfa_ok
+    storew [PATH_WIDE], 0      // does not fit or not text: opens nothing instead of something else
+pfa_ok:
     pop r1
     pop r0
     ret
 
-// com_invoke(r0 = obj_raw_ptr, r1 = vtable_byte_off) -> puts obj in ARG_MAIN[0], calls vtable fn -> r0 = HRESULT
+// path_to_ansi(): PATH_WIDE -> PATH_ANSI for the HUD & console ('?' for what the code page lacks)
+path_to_ansi:
+    push r0
+    push r1
+    storeb [PATH_ANSI], 0
+    store [ARG_MAIN + 0], 0    // CP_ACP
+    store [ARG_MAIN + 8], 0
+    ptr r0, [PATH_WIDE]
+    store [ARG_MAIN + 16], r0
+    store [ARG_MAIN + 24], -1
+    ptr r0, [PATH_ANSI]
+    store [ARG_MAIN + 32], r0
+    store [ARG_MAIN + 40], PATH_CHARS
+    store [ARG_MAIN + 48], 0
+    store [ARG_MAIN + 56], 0
+    load r0, [FP_WIDETOANSI]
+    set r1, ARG_MAIN
+    callwinx r0, r1
+    and r0, 0xFFFFFFFF
+    jne pta_ok
+    storeb [PATH_ANSI], 0
+pta_ok:
+    pop r1
+    pop r0
+    ret
+
+// --- Open File Dialog (Lazy-loads comdlg32.dll on first press of O!) ---
+// open_file_dialog() -> r0 = 1 if the user picked a file (now in PATH_PICKED), 0 if cancelled
+open_file_dialog:
+    load r0, [FP_GETOPENFILE]
+    cmp r0, 0
+    jne ofd_ready
+    set r0, DLL_COMDLG32
+    set r1, FNS_COMDLG32
+    set r2, FP_GETOPENFILE
+    call load_procs
+    cmp r0, 0
+    je ofd_done
+    set r0, OFN_TITLE_STR
+    set r1, W_OFN_TITLE
+    set r2, OFN_TITLE_STR_len + 1
+    call widen
+    set r0, OFN_FILTER_STR
+    set r1, W_OFN_FILTER
+    set r2, OFN_FILTER_STR_len + 1
+    call widen
+ofd_ready:
+    set r0, STRUCT_OFN
+    set r1, 0
+    set r2, 160
+    fillb r0, r1, r2
+    storew [PATH_PICKED], 0
+    stored [STRUCT_OFN + 0], 152
+    load r0, [S_HWND]
+    store [STRUCT_OFN + 8], r0
+    ptr r0, [W_OFN_FILTER]
+    store [STRUCT_OFN + 24], r0
+    ptr r0, [PATH_PICKED]
+    store [STRUCT_OFN + 48], r0
+    stored [STRUCT_OFN + 56], PATH_CHARS
+    ptr r0, [W_OFN_TITLE]
+    store [STRUCT_OFN + 88], r0
+    stored [STRUCT_OFN + 96], 0x1808 // FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
+    ptr r0, [STRUCT_OFN]
+    load r7, [FP_GETOPENFILE]
+    callwin r7
+    and r0, 0xFFFFFFFF         // BOOL: only the low half of rax counts
+    je ofd_done
+    set r0, 1
+ofd_done:
+    ret
+
+// --- COM Utilities ---
+
+// com_invoke(r0 = obj_raw_ptr, r1 = vtable_byte_off) -> puts obj in ARG_MAIN[0], calls the method
+//   -> r0 = HRESULT, sign-extended: negative = failed                clobbers r1, r2
 com_invoke:
     store [ARG_MAIN + 0], r0
-    peekq r2, r0                   // vtable_ptr = *(uint64*)obj
-    add r2, r1
-    peekq r2, r2                   // fn_ptr = *(uint64*)(vtable + off)
+    peekq r2, r0
+    peekq r2, r2 + r1
     set r1, ARG_MAIN
     callwinx r2, r1
+    shl r0, 32
+    sar r0, 32
     ret
 
 // com_release(r0 = obj_raw_ptr) -> safe IUnknown::Release()
@@ -875,45 +797,41 @@ com_release:
     je cr_done
     push r1
     push r2
-    set r1, 0x10                   // vtable[2] = Release
+    set r1, 0x10
     call com_invoke
     pop r2
     pop r1
 cr_done:
     ret
 
-// com_ensure_init() -> lazy loads ole32.dll & calls CoInitializeEx(NULL, COINIT_MULTITHREADED=0)
+// com_drop(r1 = slot_ram): releases the object in that slot, if any, and empties it   clobbers r0
+com_drop:
+    load r0, [r1]
+    store [r1], 0
+    jmp com_release
+
+// com_ensure_init() -> lazy loads ole32.dll & calls CoInitializeEx; r0 = 1 ok, 0 fail  clobbers r1, r2, r7
 com_ensure_init:
     load r0, [C_COM_INIT]
     cmp r0, 0
     jne cei_ok
-    ptr r0, [DLL_OLE32]
-    sys 9
+    set r0, DLL_OLE32
+    set r1, FNS_OLE32
+    set r2, FP_OLE32
+    call load_procs
     cmp r0, 0
-    je cei_fail
-    push r0
-    set r1, FN_COINITEX
-    set r2, FP_COINITEX
-    call load_proc
-    pop r0
-    push r0
-    set r1, FN_COCREATEINST
-    set r2, FP_COCREATEINST
-    call load_proc
-    pop r0
-    set r1, FN_COUNINIT
-    set r2, FP_COUNINIT
-    call load_proc
-    // CoInitializeEx(NULL, COINIT_APARTMENTTHREADED=2) -> compatible with both WIC & GetOpenFileNameA!
+    je cei_done
     set r0, 0
-    set r1, 2
+    set r1, 2                  // COINIT_APARTMENTTHREADED: right for WIC and the file dialog
     load r7, [FP_COINITEX]
     callwin r7
-    set r0, 1
-    store [C_COM_INIT], r0
+    set r1, 1
+    and r0, 0x80000000
+    je cei_store
+    set r1, 2                  // usable, but not ours to uninitialize
+cei_store:
+    store [C_COM_INIT], r1
 cei_ok:
     set r0, 1
-    ret
-cei_fail:
-    set r0, 0
+cei_done:
     ret

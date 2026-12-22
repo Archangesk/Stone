@@ -2,48 +2,51 @@
 // Stone-Audit :: 100% Pure-Stone Self-Auto-Testing & Hardware Benchmark Suite
 //
 // Verifies:
-//   1. Compiler v1.2 ISA & Win64 ABI (16-bit ops, unsigned ops, SSE2, cbwrap, callwinx)
-//   2. Self-Hosting Fixed Point (stone.exe -> stage1 -> stage2 byte-for-byte + FNV-1a)
-//   3. Bit-Exact Decoders: BMP-24, BMP-32, PPM(P6), QOI, WIC(PNG/JPG), GPU NV12 Video
-//   4. Odd-Dimension Torture (137x93 padded rows) across BMP-24/32, PPM, QOI
-//   5. Corrupt / Truncated Input Resilience across all native decoders
-//   6. Extreme Render Clipping & Surface Checksums (1280x720, 1279x719, 16x16)
-//   7. Hardware Perf Benchmarks: rdtsc cycles/px, QPC us, MPix/s, MB/s, FPS
+//   1. Compiler ISA & Win64 ABI: every kind of operand, all vector instructions, constant division
+//      against the processor's own, flags, callbacks
+//   2. The compiler itself: stone.exe -> stage 1 -> stage 2 byte for byte, shipped programs up to
+//      date with their sources, invalid programs refused with file and line, tricky ones compiled right
+//   3. Bit-exact decoders: BMP-24, BMP-32, PPM(P6), QOI, WIC(PNG/JPG), GPU NV12 video
+//   4. Malformed input: corrupt headers, impossible sizes, thousands of damaged files that end in
+//      front of an inaccessible page, no media lost and no handle left behind after a failure
+//   5. Renderer: SIMD against scalar reference code (every YUV value, random views), extreme
+//      clipping, surface checksums
+//   6. Stone-Patch: search across pieces, in-place writes, refused offsets
+//   7. Hardware benchmarks: rdtsc cycles/px, QPC us, MPix/s, MB/s, FPS
 //
-// Usage:
-//   stone-audit.exe [scratch_dir]
-//   stone-audit.exe --gen-only <scratch_dir>
+// Usage (from the folder that holds stone.exe and stone.stone):
+//   viewer\stone-audit.exe [scratch_dir]
+//   viewer\stone-audit.exe --gen-only <scratch_dir>
+// The scratch folder may hold audit_ref.png and audit_ref.jpg, made by another program from the
+// audit_ref_24.bmp that --gen-only writes. Tests whose files are missing are skipped, and say so.
 // ============================================================================
 org 0x8000
 
+audit_start:
 jmp audit_main
 
 include "win32.stone"
 include "decoders.stone"
 include "render.stone"
 
-// --- Audit RAM Layout (strictly within 0x2600..0x3FFF & 0x7000..0x7FFF) ---
+// --- Audit RAM Layout (0x2600..0x3FFF, 0x7000..0x77FF & 0x500000..0x51FFFF) ---
 const A_PASS          = 0x2600
 const A_FAIL          = 0x2608
 const A_GEN_ONLY      = 0x2610
-const A_REF_CHK       = 0x2618
-const A_ODD_CHK       = 0x2620
+const A_QOI_ALL       = 0x2618     // 1 = a_encode_qoi uses every kind of chunk
+const A_GUARD         = 0x2620     // raw addresses right behind 2 MiB of memory each: nothing is mapped there
+const A_GUARD2        = 0x2700
 const A_T_START_QPC   = 0x2628
 const A_T_START_TSC   = 0x2630
-const A_T_END_QPC     = 0x2638
-const A_T_END_TSC     = 0x2640
+const A_SKIP          = 0x2638
+const A_SEED          = 0x2640     // state of a_rand
 const A_REF_BUF       = 0x2648
 const A_ENC_BUF       = 0x2650
 const A_ENC_LEN       = 0x2658
 const A_CUR_PX        = 0x2660
 const A_CUR_BYTES     = 0x2668
 const A_CUR_ITERS     = 0x2670
-const A_SCR_LEN       = 0x2678
-const A_K32_MOD       = 0x2680
-const A_FP_CREATEPROC = 0x2688
-const A_FP_WAITOBJ    = 0x2690
-const A_FP_GETEXIT    = 0x2698
-const A_FP_DELFILE    = 0x26A0
+const A_FUZZ_OK       = 0x2678     // damaged files that still decode
 const A_VID_OK        = 0x26A8
 const A_HAS_PNG       = 0x26B0
 const A_HAS_JPG       = 0x26B8
@@ -55,24 +58,37 @@ const A_PPM_BUF       = 0x26E0
 const A_PPM_LEN       = 0x26E8
 const A_QOI_BUF       = 0x26F0
 const A_QOI_LEN       = 0x26F8
-const A_SCRATCH_TMP   = 0x2700
 const A_TMP0          = 0x2708
 const A_TMP1          = 0x2710
 const A_TMP2          = 0x2718
 const A_TMP3          = 0x2720
 const A_TMP4          = 0x2728
 const A_TMP5          = 0x2730
-const A_SAVED_W       = 0x2738
-const A_SAVED_H       = 0x2740
-const A_HUD_BASE_US   = 0x2748
-const A_HUD_BASE_TSC  = 0x2750
+const A_K_BLACK       = 0x2750     // colour conversion in plain numbers, see a_yuv_numbers
+const A_K_GAIN        = 0x2758
+const A_K_RV          = 0x2760
+const A_K_GU          = 0x2768
+const A_K_GV          = 0x2770
+const A_K_BU          = 0x2778
+
+const A_FP_CREATEPROC = 0x27A0     // same order as FNS_AUDIT
+const A_FP_WAITOBJ    = 0x27A8
+const A_FP_GETEXIT    = 0x27B0
+const A_FP_DELFILE    = 0x27B8
+const A_FP_TERMINATE  = 0x27C0
+const A_FP_HANDLES    = 0x27C8
+const A_FP_MULDIV     = 0x27D0
+const A_FP_MEMINFO    = 0x27D8
+const A_FP_ERRMODE    = 0x27E0
+const A_FP_ONCRASH    = 0x27E8
 
 const A_SCRATCH_DIR   = 0x2800     // 512B
 const A_PATH_BUF      = 0x2A00     // 512B
 const A_PATH_BUF2     = 0x2C00     // 512B
-const A_CMD_BUF       = 0x2E00     // 1024B
 const A_STARTUPINFO   = 0x3200     // 128B
 const A_PROCINFO      = 0x3280     // 32B
+const A_SECATTR       = 0x32A0     // 24B
+const A_MEMINFO       = 0x32B8     // 72B
 const A_ARGBUF        = 0x3300     // 128B
 const A_VBUF_A        = 0x3380     // 256B
 const A_VBUF_B        = 0x3480     // 256B
@@ -82,83 +98,136 @@ const A_CORRUPT_BUF   = 0x3700     // 512B
 const A_CB_SAVE       = 0x3900     // 8B
 const A_OUT_BUF       = 0x7000     // 2048B
 
+const A_CAP           = 0x500000   // 64 KiB: what a started program printed
+const A_CAP_MAX       = 0x00FFFF
+const A_CMD_BUF       = 0x510000   // 4 KiB
+const A_CMD_TMP       = 0x511000   // 1 KiB
+const A_CLAMP0        = 0x512800   // clamps -2048..2047 to a byte
+const A_LUMA          = 0x513000   // 256 x 8B
+const A_YUV_DST       = 0x514000   // 256 pixels
+const A_YUV_Y         = 0x514800   // 256B
+const A_YUV_UV        = 0x514900   // 256B
+const A_COLS          = 0x515000   // source column of every screen column, -1 = backdrop
+const A_ROWS          = 0x517000   // the same for rows
+const A_CRC           = 0x519000   // 256 x 4B: table of the CRC-32 in PNG files
+const A_VEC_OUT       = 0x51A000   // results of the vector instructions
+const A_MEDIA_COPY    = 0x51B000   // MEDIA_STATE while the renderer tests use their own pictures
+
+const A_FUZZ_COPIES   = 3000       // per format
+const A_VIEWS         = 2000
+
 // --- Strings ---
-data A_FN_CREATEPROC  = "CreateProcessA"
-data A_FN_WAITOBJ     = "WaitForSingleObject"
-data A_FN_GETEXIT     = "GetExitCodeProcess"
-data A_FN_DELFILE     = "DeleteFileA"
-data A_FN_MULDIV      = "MulDiv"
+data FNS_AUDIT        = "CreateProcessA\0WaitForSingleObject\0GetExitCodeProcess\0DeleteFileA\0TerminateProcess\0GetProcessHandleCount\0MulDiv\0K32GetProcessMemoryInfo\0SetErrorMode\0AddVectoredExceptionHandler\0"
 
 data A_DOT            = "."
 data A_GEN_FLAG       = "--gen-only"
 data A_HEX            = "0123456789ABCDEF"
+data S_ERR_DIR        = "Error: the path of the scratch folder is too long (at most 200 characters)\n"
+data S_ERR_API        = "Error: this version of Windows lacks a function the audit needs\n"
+data S_ERR_WRITE      = "Error: nothing can be written into the scratch folder\n"
 
-data A_F_BMP24        = "audit_ref_24.bmp"
-data A_F_BMP32        = "audit_ref_32.bmp"
-data A_F_PPM          = "audit_ref.ppm"
-data A_F_QOI          = "audit_ref.qoi"
+data A_REF_FILES      = "audit_ref_24.bmp\0audit_ref_32.bmp\0audit_ref.ppm\0audit_ref.qoi\0"
 data A_F_PNG          = "audit_ref.png"
 data A_F_JPG          = "audit_ref.jpg"
-data A_F_ODD_BMP24    = "audit_odd_24.bmp"
-data A_F_ODD_BMP32    = "audit_odd_32.bmp"
-data A_F_ODD_PPM      = "audit_odd.ppm"
-data A_F_ODD_QOI      = "audit_odd.qoi"
+data A_F_GENPNG       = "audit_gen.png"
+data A_F_BADPNG       = "audit_bad.png"
+data A_F_MISSING      = "audit_no_such_file.png"
 data A_F_S1           = "audit_s1.exe"
 data A_F_S2           = "audit_s2.exe"
+data A_F_CC_SRC       = "audit_cc.stone"
+data A_F_CC_EXE       = "audit_cc.exe"
+data A_F_OUT          = "audit_out.txt"
+data A_F_PATCH        = "audit_patch.bin"
 
-data A_STONE_EXE      = "stone.exe"
+data A_STONE_EXE      = ".\\stone.exe"
 data A_STONE_SRC      = "stone.stone"
+data A_PATCH_EXE      = ".\\tools\\stone-patch.exe"
 data A_CMD_BUILD      = " build "
 data A_VID_SPACE      = "C:\\Users\\KoKo\\Videos\\spacetrip.mp4"
 data A_VID_NIKE       = "C:\\Users\\KoKo\\Videos\\Nike_Stop_motion.mp4"
+data A_HUD_FILE       = "spacetrip.mp4"
 
-data S_BANNER         = "========================================================================\nStone-Audit v1.2 :: 100% Pure-Stone Self-Test & Hardware Perf Audit\n========================================================================\n"
-data S_SEC_ISA        = "\n[1] Compiler v1.2 ISA & Win64 ABI Self-Tests\n"
-data S_SEC_SH         = "\n[2] Self-Hosting Fixed-Point Verification\n"
-data S_SEC_DEC        = "\n[3] Bit-Exact Decoder & Odd-Dimension Verification\n"
-data S_SEC_RES        = "\n[4] Corrupt-Input Resilience & Extreme Clipping Torture\n"
-data S_SEC_SURF       = "\n[5] Render Surface FNV-1a Checksums (Regression Guard)\n"
-data S_SEC_BENCH      = "\n[6] Hardware Performance Benchmarks (rdtsc + QPC)\n"
+data S_BANNER         = "========================================================================\nStone-Audit v1.3 :: 100% Pure-Stone Self-Test & Hardware Perf Audit\n========================================================================\n"
+data S_SEC_ISA        = "\n[1] Compiler v1.3 ISA & Win64 ABI Self-Tests\n"
+data S_SEC_SH         = "\n[2] Compiler: Fixed Point, Shipped Programs & Diagnostics\n"
+data S_SEC_DEC        = "\n[3] Bit-Exact Decoder, Odd-Dimension & Video Verification\n"
+data S_SEC_RES        = "\n[4] Malformed-Input Resilience\n"
+data S_SEC_SURF       = "\n[5] Renderer: Scalar Reference, Extreme Clipping & Surface Checksums\n"
+data S_SEC_PATCH      = "\n[6] Stone-Patch\n"
+data S_SEC_BENCH      = "\n[7] Hardware Performance Benchmarks (rdtsc + QPC)\n"
 data S_BENCH_HDR      = "BENCHMARK                 |    US/IT | CYC/PX |     FPS |  MPIX/S |    MB/S\n"
 data S_BENCH_SEP      = "--------------------------+----------+--------+---------+---------+--------\n"
 data S_PASS_TAG       = "  [PASS] "
 data S_FAIL_TAG       = "  [FAIL] "
+data S_SKIP_TAG       = "  [SKIP] "
+data S_NO_FILE        = " (no such file here)\n"
+data S_EXPECTED       = " (expected 0x"
 data S_SUM_LINE       = "\n========================================================================\nTOTAL: "
 data S_SUM_PASS       = " PASS, "
-data S_SUM_FAIL       = " FAIL\n========================================================================\n"
+data S_SUM_FAIL       = " FAIL"
+data S_SUM_COMMA      = ", "
+data S_SUM_SKIP       = " SKIPPED"
+data S_SUM_END        = "\n========================================================================\n"
 data S_GEN_DONE       = "GEN_ONLY_OK "
 
-// Test labels
+data S_PPM_GOOD       = "P6\n4 4\n255\n"
+data S_PPM_DEEP       = "P6\n4 4\n65535\n"
+data S_PPM_WRAP       = "P6\n18446744073709551617 1\n255\n"
+data S_PPM_HUGE       = "P6\n60000 6000\n255\n"
+
+// Test labels; where one test runs for every format they form a list, in the order of a_encode
 data T_ISA_WORD       = "loadw/peekw/pokew isolation"
 data T_ISA_UNSIGNED   = "unsigned udiv/umod/jb/jbe/ja/jae"
 data T_ISA_SSE2       = "SSE2 vmovd/vsplatd/vload/vstore/vpaddusb/vpsubusb/vpavgb/logic"
-data T_ISA_VFILL      = "SSE2 vfill4 aligned & odd vector counts (1,3,5,17,32)"
-data T_ISA_VCOPY      = "ERMS vcopy4 odd byte tails (1,7,19,65,257)"
+data T_ISA_VFILL      = "SSE2 vfill4 aligned & odd vector counts (1,3,5,15)"
+data T_ISA_VCOPY      = "ERMS vcopy4 odd byte tails (1,7,19,65)"
 data T_ISA_CBWRAP     = "cbwrap Win64->Stone callback trampoline (7,3,5,9 -> 7359)"
 data T_ISA_CALLWINX   = "callwinx Win64 MulDiv(1000,3,4) == 750"
+data T_ISA_FLAGS      = "flags survive set rX, 0; js/jns; all ten conditional moves; bswap"
+data T_ISA_OPERANDS   = "scaled raw pointers, chained offsets, immediates, -CONST"
+data T_ISA_DIV        = "div/mod/udiv/umod/mul by constants == the processor's (2,000 values)"
+data T_ISA_VECTORS    = "64 vector instructions on v8..v15 give the documented results"
+data T_ISA_CBVEC      = "callbacks hand v6..v15 back unchanged"
+data T_ISA_LOOPS      = "small loops and functions stay within one 64-byte line, whatever comes before"
+data T_SH_MISSING     = "stone.exe and stone.stone are in the current folder"
 data T_SH_FP          = "stone.exe -> stage1 -> stage2 byte-for-byte match"
-data T_DEC_BMP24      = "STONE-BMP 24-bit bottom-up (1280x720) bit-exact"
-data T_DEC_BMP32      = "STONE-BMP 32-bit top-down (1280x720) bit-exact"
-data T_DEC_PPM        = "STONE-PPM P6 w/ comment (1280x720) bit-exact"
-data T_DEC_QOI        = "STONE-QOI lossless (1280x720) bit-exact"
-data T_DEC_MLF_BMP24  = "media_load_file magic dispatch BMP-24 bit-exact"
-data T_DEC_MLF_PPM    = "media_load_file magic dispatch PPM bit-exact"
-data T_DEC_MLF_QOI    = "media_load_file magic dispatch QOI bit-exact"
-data T_ODD_BMP24      = "Odd-dim 137x93 BMP-24 padded stride bit-exact"
-data T_ODD_BMP32      = "Odd-dim 137x93 BMP-32 bit-exact"
-data T_ODD_PPM        = "Odd-dim 137x93 PPM bit-exact"
-data T_ODD_QOI        = "Odd-dim 137x93 QOI bit-exact"
+data T_SHIPPED        = " is exactly what its source compiles to"
+data T_CC_REJECT      = "19 invalid programs are refused with file, line and reason"
+data T_CC_ACCEPT      = "6 tricky programs compile and print what they should"
+data T_CC_CRASH       = "a crash under stone run: file, line, reason, registers, exit code; no false alarm"
+data T_CRASHED        = "The audit itself crashed: exception 0x"
+data T_CRASHED_AT     = " at 0x"
+data T_CRASHED_IN     = " (addresses: stone inspect viewer\\stone_audit.stone)"
+data T_DEC_LIST       = "STONE-BMP 24-bit bottom-up (1280x720) bit-exact\0STONE-BMP 32-bit top-down (1280x720) bit-exact\0STONE-PPM P6 w/ comment (1280x720) bit-exact\0STONE-QOI lossless (1280x720) bit-exact\0media_load_file magic dispatch BMP-24 bit-exact\0media_load_file magic dispatch BMP-32 bit-exact\0media_load_file magic dispatch PPM bit-exact\0media_load_file magic dispatch QOI bit-exact\0"
+data T_DEC_QOI_HAND   = "STONE-QOI hand-written file: all six chunk kinds, wrap-around, black run first"
+data T_ODD_LIST       = "Odd-dim 137x93 BMP-24 padded stride bit-exact\0Odd-dim 137x93 BMP-32 bit-exact\0Odd-dim 137x93 PPM bit-exact\0Odd-dim 137x93 QOI bit-exact\0"
+data T_WIDTHS         = "Widths 1 to 130 in all four formats bit-exact"
+data T_WIC_GEN        = "WIC-HW PNG written by Stone (137x93) bit-exact"
 data T_WIC_PNG        = "WIC-HW PNG (1280x720) bit-exact"
 data T_WIC_JPG        = "WIC-HW JPG (1280x720) valid decode"
-data T_VID_4K         = "MF-GPU-NV12 spacetrip.mp4 (4096x1716) 30-frame decode"
+data T_VID_4K         = "MF-GPU-NV12 spacetrip.mp4 (4096x1716) decode"
 data T_VID_NIKE       = "MF-GPU-NV12 Nike_Stop_motion.mp4 (640x360) 30-frame decode"
+data T_VID_REWIND     = "MF-GPU-NV12 played to its end, then back to the very first frame"
 data T_COR_BMP_TRUNC  = "Corrupt: truncated 10-byte BMP rejected"
+data T_COR_BMP_SHORT  = "Corrupt: BMP without its last byte rejected"
 data T_COR_BMP_COMP   = "Corrupt: BMP invalid compression=99 rejected"
 data T_COR_BMP_ZERO   = "Corrupt: BMP zero width rejected"
+data T_COR_BMP_HUGE   = "Corrupt: BMP of 128 bytes that claims 30000x30000 rejected, nothing allocated"
 data T_COR_PPM_TRUNC  = "Corrupt: truncated PPM rejected"
 data T_COR_PPM_MAXV   = "Corrupt: PPM maxval=65535 rejected"
+data T_COR_PPM_WRAP   = "Corrupt: PPM width 2^64 + 1 rejected"
+data T_COR_PPM_HUGE   = "Corrupt: PPM of 128 bytes that claims 60000x6000 rejected, nothing allocated"
 data T_COR_QOI_TRUNC  = "Corrupt: truncated 10-byte QOI rejected"
+data T_COR_QOI_HUGE   = "Corrupt: QOI of 128 bytes that claims 20000x20000 rejected, nothing allocated"
+data T_COR_CONTROL    = "Control: the same files without their defects are accepted"
 data T_COR_GARBAGE    = "Corrupt: random garbage rejected by all native decoders"
+data T_FUZZ_LIST      = "Fuzz: 3,000 damaged BMP-24 files\0Fuzz: 3,000 damaged BMP-32 files\0Fuzz: 3,000 damaged PPM files\0Fuzz: 3,000 damaged QOI files\0"
+data S_FUZZ_OK        = " harmless, still readable: "
+data T_KEEP_MEDIA     = "A file that cannot be opened leaves the current picture alone"
+data T_LEAKS          = "180 pictures opened or refused: no handle and no memory left behind"
+data T_LEAKS_VIDEO    = "10 videos opened and closed: no handle, memory or texture left behind"
+data T_YUV            = "NV12 kernel == scalar formula for all 67,108,864 inputs (4 matrices x Y x U x V)"
+data T_VIEWS          = "2,000 random views (BGRA & NV12, any size, zoom and place) == scalar renderer"
 data T_CLIP_BGRA      = "Extreme clipping BGRA (1280x720, 1279x719, 16x16, offscreen, odd-pan)"
 data T_CLIP_NV12      = "Extreme clipping NV12 (1280x720, 1279x719, offscreen, odd-pan, zoom)"
 data T_SURF_1TO1      = "SURF_BGRA_1TO1_720P   = 0x"
@@ -167,8 +236,12 @@ data T_SURF_Z4X       = "SURF_BGRA_ZOOM4X_720P = 0x"
 data T_SURF_ODD       = "SURF_BGRA_ODDPAN_720P = 0x"
 data T_SURF_OFF       = "SURF_BGRA_OFFSCR_720P = 0x"
 data T_SURF_HUD       = "SURF_BGRA_HUD_720P    = 0x"
-data T_SURF_NV_1TO1   = "SURF_NV12_1TO1_720P   = 0x"
-data T_SURF_NV_FIT    = "SURF_NV12_FIT_720P    = 0x"
+data T_SURF_NV_1TO1   = "SURF_NV12_1TO1_720P   == scalar renderer: 0x"
+data T_SURF_NV_FIT    = "SURF_NV12_FIT_720P    == scalar renderer: 0x"
+data T_PAT_FIND       = "find: a match across two 1 MiB pieces of a file"
+data T_PAT_DUMP       = "dump: offset, hex and text columns"
+data T_PAT_WRITE      = "patch: the last byte of a 5,000,000-byte file changed, all others untouched"
+data T_PAT_RANGE      = "patch: offsets behind the end or near 2^64 refused, file untouched"
 
 // Benchmark names (padded to 26 chars for clean alignment)
 data B_BMP24          = "BMP24_DECODE_720P         "
@@ -183,6 +256,7 @@ data B_REN_FIT        = "RENDER_BGRA_FIT_720P      "
 data B_REN_Z4X        = "RENDER_BGRA_ZOOM4X_720P   "
 data B_REN_HUD        = "RENDER_HUD_SSE2_BAR       "
 data B_VID_STEP       = "VID_4K_GPU_DECODE_STEP    "
+data B_VID_PACED      = "VID_4K_STEP_WHILE_PLAYING "
 data B_REN_NV_FIT     = "RENDER_NV12_4K_FIT        "
 data B_REN_NV_1TO1    = "RENDER_NV12_4K_1TO1       "
 
@@ -431,100 +505,115 @@ a_join_path:
 
 // a_report(r0 = label_ram, r1 = pass_flag 1/0)
 a_report:
-    push r0
-    push r1
-    push r2
     cmp r1, 1
-    je ar_ok
-    load r2, [A_FAIL]
-    inc r2
-    store [A_FAIL], r2
+    je arp_ok
+    push r1
+    load r1, [A_FAIL]
+    inc r1
+    store [A_FAIL], r1
+    pop r1
     prints S_FAIL_TAG
-    jmp ar_nm
-ar_ok:
-    load r2, [A_PASS]
-    inc r2
-    store [A_PASS], r2
+    jmp arp_name
+arp_ok:
+    push r1
+    load r1, [A_PASS]
+    inc r1
+    store [A_PASS], r1
+    pop r1
     prints S_PASS_TAG
-ar_nm:
+arp_name:
     prints r0
     putc '\n'
-    pop r2
-    pop r1
-    pop r0
     ret
 
-// a_write_file(r0 = path_ram, r1 = raw_ptr, r2 = byte_len) -> r0 = 1 ok, 0 fail
+// a_skip(r0 = label_ram): a test that needs a file this computer does not have
+a_skip:
+    push r1
+    load r1, [A_SKIP]
+    inc r1
+    store [A_SKIP], r1
+    pop r1
+    prints S_SKIP_TAG
+    prints r0
+    prints S_NO_FILE
+    ret
+
+// a_check_sum(r0 = label_ram, r1 = checksum, r2 = the right one)                    clobbers r0, r1
+a_check_sum:
+    push r3
+    mov r3, r1
+    set r1, A_OUT_BUF
+    call buf_append_str
+    mov r0, r3
+    call a_buf_hex64
+    cmp r3, r2
+    je acs_report
+    set r0, S_EXPECTED
+    call buf_append_str
+    mov r0, r2
+    call a_buf_hex64
+    storeb [r1], ')'
+    storeb [r1 + 1], 0
+acs_report:
+    set r1, 0
+    set r0, 1
+    cmp r3, r2
+    cmove r1, r0
+    set r0, A_OUT_BUF
+    pop r3
+    jmp a_report
+
+// a_write_file(r0 = path_ram, r1 = raw_ptr, r2 = byte_len) -> r0 = 1 if all of it was written
 a_write_file:
     push r3
     push r4
     push r5
     push r6
     push r7
-    mov r5, r1                     // raw_ptr
-    mov r6, r2                     // total_len
+    push r1
+    push r2
     ptr r0, [r0]
     set r1, 0x40000000             // GENERIC_WRITE
     set r2, 0
     set r3, 0
     set r4, 2                      // CREATE_ALWAYS
-    push r5
-    push r6
     set r5, 0x80
     set r6, 0
     sys 4
-    pop r6
-    pop r5
+    pop r2
+    pop r1
+    mov r5, r0                     // r5 = file
+    set r6, 0                      // r6 = result
     cmp r0, -1
-    je awf_fail
-    mov r4, r0                     // hFile
-    set r7, 0                      // written_total
-awf_lp:
-    cmp r7, r6
-    jge awf_done
-    mov r2, r6
-    sub r2, r7
-    set r0, 0x01000000
-    cmp r2, r0
-    jle awf_ch_ok
-    mov r2, r0
-awf_ch_ok:
-    mov r0, r4
-    mov r1, r5
-    add r1, r7
+    je awf_done
+    store [A_TMP0], 0
     ptr r3, [A_TMP0]
-    push r4
     set r4, 0
     sys 2
-    pop r4
-    cmp r0, 0
-    je awf_fail_close
     loadd r0, [A_TMP0]
-    cmp r0, 0
-    je awf_done
-    add r7, r0
-    jmp awf_lp
+    cmp r0, r2
+    jne awf_close
+    set r6, 1
+awf_close:
+    mov r0, r5
+    sys 5
 awf_done:
-    mov r0, r4
-    sys 5
-    set r0, 1
+    mov r0, r6
     pop r7
     pop r6
     pop r5
     pop r4
     pop r3
     ret
-awf_fail_close:
-    mov r0, r4
-    sys 5
-awf_fail:
-    set r0, 0
-    pop r7
-    pop r6
-    pop r5
-    pop r4
-    pop r3
-    ret
+
+// a_save(r0 = file name, r1 = raw_ptr, r2 = byte_len) -> r0 = 1 if it is now in the scratch folder
+a_save:
+    push r1
+    set r1, A_PATH_BUF
+    call a_join_path
+    pop r1
+    set r0, A_PATH_BUF
+    jmp a_write_file
 
 // a_file_exists(r0 = path_ram) -> r0 = 1 if readable, 0 else
 a_file_exists:
@@ -599,21 +688,116 @@ asfn_z:
     set r0, 0
     ret
 
-// a_print_surf_chk(r0 = label_ram, r1 = hash)
-a_print_surf_chk:
-    push r0
+// a_strlen(r0 = text in RAM) -> r0 = its length
+a_strlen:
     push r1
     push r2
-    mov r2, r1
-    set r1, A_OUT_BUF
-    call buf_append_str
-    mov r0, r2
-    call a_buf_hex64
-    prints A_OUT_BUF
-    putc '\n'
+    mov r1, r0
+asl_char:
+    loadb r2, [r1]
+    inc r1
+    cmp r2, 0
+    jne asl_char
+    sub r1, r0
+    lea r0, r1 - 1
     pop r2
     pop r1
-    pop r0
+    ret
+
+// a_after(r0 = text in RAM) -> r0 = what follows its terminator: the next entry of a list
+a_after:
+    push r1
+    mov r1, r0
+    call a_strlen
+    add r0, r1
+    inc r0
+    pop r1
+    ret
+
+// a_contains(r0 = text, r1 = fragment) -> r0 = 1 if it occurs in the text
+a_contains:
+    push r2
+    push r3
+    push r4
+    push r5
+act_start:
+    mov r2, r0
+    mov r3, r1
+act_char:
+    loadb r4, [r3]
+    cmp r4, 0
+    je act_yes
+    loadb r5, [r2]
+    inc r2
+    inc r3
+    cmp r4, r5
+    je act_char
+    loadb r4, [r0]
+    inc r0
+    cmp r4, 0
+    jne act_start
+    set r0, 0
+    jmp act_done
+act_yes:
+    set r0, 1
+act_done:
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    ret
+
+// a_rand() -> r0 = next number of a sequence that is the same in every run (xorshift64*)
+a_rand:
+    push r1
+    load r0, [A_SEED]
+    mov r1, r0
+    shr r1, 12
+    xor r0, r1
+    mov r1, r0
+    shl r1, 25
+    xor r0, r1
+    mov r1, r0
+    shr r1, 27
+    xor r0, r1
+    store [A_SEED], r0
+    mul r0, 0x2545F4914F6CDD1D
+    pop r1
+    ret
+
+// a_below(r0 = limit, less than 2^32) -> r0 = random number from 0 to limit - 1
+a_below:
+    push r1
+    mov r1, r0
+    call a_rand
+    shr r0, 32
+    mul r0, r1
+    shr r0, 32
+    pop r1
+    ret
+
+// a_guarded(r0 = bytes, a multiple of 4096) -> r0 = raw address right behind that much memory. Nothing
+// is mapped there: whoever reads or writes one byte too far crashes instead of passing the test
+a_guarded:
+    push r1
+    push r2
+    push r3
+    push r4
+    mov r4, r0
+    set r0, 0
+    lea r1, r4 + 65536
+    set r2, 0x2000                 // MEM_RESERVE
+    set r3, 0x01                   // PAGE_NOACCESS
+    sys 7
+    mov r1, r4
+    set r2, 0x1000                 // MEM_COMMIT
+    set r3, 0x04
+    sys 7
+    add r0, r4
+    pop r4
+    pop r3
+    pop r2
+    pop r1
     ret
 
 // a_print_bench(r0 = name_ram, r1 = total_us, r2 = total_tsc) using A_CUR_PX, A_CUR_BYTES, A_CUR_ITERS
@@ -753,7 +937,7 @@ apb_pxok:
     ret
 
 // ============================================================================
-// [1] COMPILER v1.2 ISA & WIN64 ABI SELF-TESTS
+// [1] COMPILER v1.3 ISA & WIN64 ABI SELF-TESTS
 // ============================================================================
 a_cb_target:
     store [A_CB_SAVE], r0
@@ -765,7 +949,7 @@ a_cb_target:
     add r0, r3
     ret
 
-test_isa_v12:
+test_isa:
     prints S_SEC_ISA
 
     // 1a. loadw / peekw / pokew
@@ -988,10 +1172,7 @@ ti_cb_r:
     call a_report
 
     // 1g. callwinx MulDiv(1000, 3, 4) == 750
-    load r0, [A_K32_MOD]
-    ptr r1, [A_FN_MULDIV]
-    sys 10
-    mov r5, r0
+    load r5, [A_FP_MULDIV]
     set r0, 1000
     store [A_ARGBUF + 0], r0
     set r0, 3
@@ -1000,6 +1181,7 @@ ti_cb_r:
     store [A_ARGBUF + 16], r0
     set r1, A_ARGBUF
     callwinx r5, r1
+    and r0, 0xFFFFFFFF
     set r1, 0
     cmp r0, 750
     jne ti_cw_r
@@ -1007,7 +1189,7 @@ ti_cb_r:
 ti_cw_r:
     set r0, T_ISA_CALLWINX
     call a_report
-    ret
+    jmp test_isa_v13
 
 // ti_chk_vfill(r3 = vec_cnt) -> r0 = 1 ok, 0 fail (uses A_VBUF_OUT 256B, sentinel 0xDEADBEEF)
 ti_chk_vfill:
@@ -1135,225 +1317,1316 @@ tcvc_bad:
     pop r1
     ret
 
+
+// --- What came with v1.3. In all of these r5 = 1 as long as everything is right ---
+
+// a_same(r0, r1): clears r5 unless both are equal
+a_same:
+    cmp r0, r1
+    je as_yes
+    set r5, 0
+as_yes:
+    ret
+
+// a_differs(r0, r1): sets r7 to something else than 0 unless both are equal
+a_differs:
+    xor r0, r1
+    or r7, r0
+    ret
+
+// ti_conditions(r2, r3) -> r0 = one bit per conditional move that fires after `cmp r2, r3`:
+// e ne l le g ge b be a ae                                                    clobbers r1, r4
+ti_conditions:
+    set r0, 0
+    set r4, 1
+    set r1, 0
+    cmp r2, r3
+    cmove r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovne r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovl r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovle r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovg r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovge r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovb r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovbe r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmova r1, r4
+    shl r0, 1
+    or r0, r1
+    set r1, 0
+    cmp r2, r3
+    cmovae r1, r4
+    shl r0, 1
+    or r0, r1
+    ret
+
+const TI_SEVEN = 7
+
+// Input of the vector test, its 64 results of 16 bytes in all, and their hash
+bytes TV_A = 0x00, 0x01, 0x7F, 0x80, 0xFF, 0xFE, 0x10, 0x90, 0x55, 0xAA, 0x33, 0xCC, 0x0F, 0xF0, 0x81, 0x7E
+bytes TV_B = 0x80, 0xFF, 0x01, 0x7F, 0x02, 0xFD, 0x90, 0x10, 0xAA, 0x55, 0xC3, 0x3C, 0x04, 0x0E, 0x7E, 0x83
+const TV_BYTES = 1024
+const TV_HASH = 0xEF29CA5141026101
+
+test_isa_v13:
+    // 1h. Flags, conditional moves, byte order
+    set r5, 1
+    set r2, 5
+    cmp r2, 9
+    set r0, 0                      // must not touch the flags
+    jl ti_flag_kept
+    set r5, 0
+ti_flag_kept:
+    sub r2, 6                      // -1
+    js ti_negative
+    set r5, 0
+ti_negative:
+    and r2, 0x7FFFFFFF
+    jns ti_positive
+    set r5, 0
+ti_positive:
+    set r2, -1                     // below 1, or as an unsigned number far above it
+    set r3, 1
+    call ti_conditions
+    set r1, 0b0111000011
+    call a_same
+    set r2, 1
+    set r3, -1
+    call ti_conditions
+    set r1, 0b0100111100
+    call a_same
+    mov r2, r3
+    call ti_conditions
+    set r1, 0b1001010101
+    call a_same
+    set r0, 0x0102030405060708
+    bswap r0
+    set r1, 0x0807060504030201
+    call a_same
+    set r0, 0x01020304
+    bswapd r0
+    set r1, 0x04030201
+    call a_same
+    mov r1, r5
+    set r0, T_ISA_FLAGS
+    call a_report
+
+    // 1i. Operands
+    set r5, 1
+    ptr r6, [A_VBUF_A]
+    set r7, 3
+    set r0, 0x1122334455667788
+    pokeq r6 + r7*8 + 16, r0       // = A_VBUF_A + 40
+    mov r1, r0
+    load r0, [A_VBUF_A + 40]
+    call a_same
+    peekd r0, r6 + r7*8 + 20
+    set r1, 0x11223344
+    call a_same
+    peekw r0, r6 + r7*2 + 36
+    set r1, 0x5566
+    call a_same
+    peekb r0, r6 + 47
+    set r1, 0x11
+    call a_same
+    pokeb r6 + r7 + 37, 0x99
+    set r1, A_VBUF_A + 44
+    load r0, [r1 - 8 + 4]          // two offsets add up
+    set r1, 0x1122334455667799
+    call a_same
+    lea r0, r6 + r7*4 - 12
+    mov r1, r6
+    call a_same
+    store [A_VBUF_A], -2           // the whole 64 bits
+    mov r0, [A_VBUF_A]
+    set r1, -2
+    call a_same
+    set r0, -TI_SEVEN
+    set r1, -7
+    call a_same
+    mov r1, r5
+    set r0, T_ISA_OPERANDS
+    call a_report
+
+    // 1j. The compiler turns arithmetic with constants into shifts and multiplications; here every
+    //     result is compared with what the processor's own instructions say
+    set r7, 0                      // r7 = differences
+    set r4, 2000
+ti_dividend:
+    call a_rand
+    mov r5, r0
+    call a_rand
+    and r0, 63
+    sar r5, r0                     // any size, both signs
+    set r6, 7
+    mov r0, r5
+    div r0, 7
+    mov r1, r5
+    div r1, r6
+    call a_differs
+    mov r0, r5
+    mod r0, 7
+    mov r1, r5
+    mod r1, r6
+    call a_differs
+    mov r0, r5
+    udiv r0, 7
+    mov r1, r5
+    udiv r1, r6
+    call a_differs
+    mov r0, r5
+    umod r0, 7
+    mov r1, r5
+    umod r1, r6
+    call a_differs
+    mov r0, r5
+    mul r0, 7
+    mov r1, r5
+    mul r1, r6
+    call a_differs
+    set r6, 10
+    mov r0, r5
+    div r0, 10
+    mov r1, r5
+    div r1, r6
+    call a_differs
+    mov r0, r5
+    mod r0, 10
+    mov r1, r5
+    mod r1, r6
+    call a_differs
+    mov r0, r5
+    udiv r0, 10
+    mov r1, r5
+    udiv r1, r6
+    call a_differs
+    mov r0, r5
+    umod r0, 10
+    mov r1, r5
+    umod r1, r6
+    call a_differs
+    mov r0, r5
+    mul r0, 10
+    mov r1, r5
+    mul r1, r6
+    call a_differs
+    set r6, -3
+    mov r0, r5
+    div r0, -3
+    mov r1, r5
+    div r1, r6
+    call a_differs
+    mov r0, r5
+    mod r0, -3
+    mov r1, r5
+    mod r1, r6
+    call a_differs
+    mov r0, r5
+    udiv r0, -3
+    mov r1, r5
+    udiv r1, r6
+    call a_differs
+    mov r0, r5
+    umod r0, -3
+    mov r1, r5
+    umod r1, r6
+    call a_differs
+    mov r0, r5
+    mul r0, -3
+    mov r1, r5
+    mul r1, r6
+    call a_differs
+    set r6, 255
+    mov r0, r5
+    div r0, 255
+    mov r1, r5
+    div r1, r6
+    call a_differs
+    mov r0, r5
+    mod r0, 255
+    mov r1, r5
+    mod r1, r6
+    call a_differs
+    mov r0, r5
+    udiv r0, 255
+    mov r1, r5
+    udiv r1, r6
+    call a_differs
+    mov r0, r5
+    umod r0, 255
+    mov r1, r5
+    umod r1, r6
+    call a_differs
+    mov r0, r5
+    mul r0, 255
+    mov r1, r5
+    mul r1, r6
+    call a_differs
+    set r6, 4096
+    mov r0, r5
+    div r0, 4096
+    mov r1, r5
+    div r1, r6
+    call a_differs
+    mov r0, r5
+    mod r0, 4096
+    mov r1, r5
+    mod r1, r6
+    call a_differs
+    mov r0, r5
+    udiv r0, 4096
+    mov r1, r5
+    udiv r1, r6
+    call a_differs
+    mov r0, r5
+    umod r0, 4096
+    mov r1, r5
+    umod r1, r6
+    call a_differs
+    mov r0, r5
+    mul r0, 4096
+    mov r1, r5
+    mul r1, r6
+    call a_differs
+    set r6, 1000000007
+    mov r0, r5
+    div r0, 1000000007
+    mov r1, r5
+    div r1, r6
+    call a_differs
+    mov r0, r5
+    mod r0, 1000000007
+    mov r1, r5
+    mod r1, r6
+    call a_differs
+    mov r0, r5
+    udiv r0, 1000000007
+    mov r1, r5
+    udiv r1, r6
+    call a_differs
+    mov r0, r5
+    umod r0, 1000000007
+    mov r1, r5
+    umod r1, r6
+    call a_differs
+    mov r0, r5
+    mul r0, 1000000007
+    mov r1, r5
+    mul r1, r6
+    call a_differs
+    set r6, 0x100000001
+    mov r0, r5
+    div r0, 0x100000001
+    mov r1, r5
+    div r1, r6
+    call a_differs
+    mov r0, r5
+    mod r0, 0x100000001
+    mov r1, r5
+    mod r1, r6
+    call a_differs
+    mov r0, r5
+    udiv r0, 0x100000001
+    mov r1, r5
+    udiv r1, r6
+    call a_differs
+    mov r0, r5
+    umod r0, 0x100000001
+    mov r1, r5
+    umod r1, r6
+    call a_differs
+    mov r0, r5
+    mul r0, 0x100000001
+    mov r1, r5
+    mul r1, r6
+    call a_differs
+    dec r4
+    jne ti_dividend
+    set r1, 0
+    set r0, 1
+    cmp r7, 0
+    cmove r1, r0
+    set r0, T_ISA_DIV
+    call a_report
+
+    // 1k. Vector instructions, on fixed input; the hash of all results was computed elsewhere
+    ptr r0, [TV_A]
+    vload v14, r0
+    ptr r0, [TV_B]
+    vload v15, r0
+    ptr r6, [A_VEC_OUT]
+    vmov v8, v14
+    vmov v8, v15
+    vstore r6, v8
+    vmov v8, v14
+    vpand v8, v15
+    vstore r6 + 16, v8
+    vmov v8, v14
+    vpandn v8, v15
+    vstore r6 + 32, v8
+    vmov v8, v14
+    vpor v8, v15
+    vstore r6 + 48, v8
+    vmov v8, v14
+    vpxor v8, v15
+    vstore r6 + 64, v8
+    vmov v8, v14
+    vpaddb v8, v15
+    vstore r6 + 80, v8
+    vmov v8, v14
+    vpsubb v8, v15
+    vstore r6 + 96, v8
+    vmov v8, v14
+    vunpcklb v8, v15
+    vstore r6 + 112, v8
+    vmov v8, v14
+    vunpckhb v8, v15
+    vstore r6 + 128, v8
+    vmov v8, v14
+    vpcmpeqb v8, v15
+    vstore r6 + 144, v8
+    vmov v8, v14
+    vpcmpgtb v8, v15
+    vstore r6 + 160, v8
+    vmov v8, v14
+    vpaddw v8, v15
+    vstore r6 + 176, v8
+    vmov v8, v14
+    vpsubw v8, v15
+    vstore r6 + 192, v8
+    vmov v8, v14
+    vunpcklw v8, v15
+    vstore r6 + 208, v8
+    vmov v8, v14
+    vunpckhw v8, v15
+    vstore r6 + 224, v8
+    vmov v8, v14
+    vpcmpeqw v8, v15
+    vstore r6 + 240, v8
+    vmov v8, v14
+    vpcmpgtw v8, v15
+    vstore r6 + 256, v8
+    vmov v8, v14
+    vpaddd v8, v15
+    vstore r6 + 272, v8
+    vmov v8, v14
+    vpsubd v8, v15
+    vstore r6 + 288, v8
+    vmov v8, v14
+    vunpckld v8, v15
+    vstore r6 + 304, v8
+    vmov v8, v14
+    vunpckhd v8, v15
+    vstore r6 + 320, v8
+    vmov v8, v14
+    vpcmpeqd v8, v15
+    vstore r6 + 336, v8
+    vmov v8, v14
+    vpcmpgtd v8, v15
+    vstore r6 + 352, v8
+    vmov v8, v14
+    vpaddq v8, v15
+    vstore r6 + 368, v8
+    vmov v8, v14
+    vpsubq v8, v15
+    vstore r6 + 384, v8
+    vmov v8, v14
+    vunpcklq v8, v15
+    vstore r6 + 400, v8
+    vmov v8, v14
+    vunpckhq v8, v15
+    vstore r6 + 416, v8
+    vmov v8, v14
+    vpaddusb v8, v15
+    vstore r6 + 432, v8
+    vmov v8, v14
+    vpsubusb v8, v15
+    vstore r6 + 448, v8
+    vmov v8, v14
+    vpaddusw v8, v15
+    vstore r6 + 464, v8
+    vmov v8, v14
+    vpsubusw v8, v15
+    vstore r6 + 480, v8
+    vmov v8, v14
+    vpaddsw v8, v15
+    vstore r6 + 496, v8
+    vmov v8, v14
+    vpsubsw v8, v15
+    vstore r6 + 512, v8
+    vmov v8, v14
+    vpavgb v8, v15
+    vstore r6 + 528, v8
+    vmov v8, v14
+    vpavgw v8, v15
+    vstore r6 + 544, v8
+    vmov v8, v14
+    vpmullw v8, v15
+    vstore r6 + 560, v8
+    vmov v8, v14
+    vpmulhw v8, v15
+    vstore r6 + 576, v8
+    vmov v8, v14
+    vpmulhuw v8, v15
+    vstore r6 + 592, v8
+    vmov v8, v14
+    vpmuludq v8, v15
+    vstore r6 + 608, v8
+    vmov v8, v14
+    vpmaddwd v8, v15
+    vstore r6 + 624, v8
+    vmov v8, v14
+    vpsadbw v8, v15
+    vstore r6 + 640, v8
+    vmov v8, v14
+    vpminub v8, v15
+    vstore r6 + 656, v8
+    vmov v8, v14
+    vpmaxub v8, v15
+    vstore r6 + 672, v8
+    vmov v8, v14
+    vpminsw v8, v15
+    vstore r6 + 688, v8
+    vmov v8, v14
+    vpmaxsw v8, v15
+    vstore r6 + 704, v8
+    vmov v8, v14
+    vpackus v8, v15
+    vstore r6 + 720, v8
+    vmov v8, v14
+    vpackss v8, v15
+    vstore r6 + 736, v8
+    vmov v8, v14
+    vpackssd v8, v15
+    vstore r6 + 752, v8
+    vmov v8, v14
+    vpshufb v8, v15
+    vstore r6 + 768, v8
+    vmov v8, v14
+    vpmaddub v8, v15
+    vstore r6 + 784, v8
+    vmov v8, v14
+    vpmulhrs v8, v15
+    vstore r6 + 800, v8
+    vmov v8, v14
+    vpsllw v8, 5
+    vstore r6 + 816, v8
+    vmov v8, v14
+    vpsrlw v8, 5
+    vstore r6 + 832, v8
+    vmov v8, v14
+    vpsraw v8, 5
+    vstore r6 + 848, v8
+    vmov v8, v14
+    vpslld v8, 11
+    vstore r6 + 864, v8
+    vmov v8, v14
+    vpsrld v8, 11
+    vstore r6 + 880, v8
+    vmov v8, v14
+    vpsrad v8, 11
+    vstore r6 + 896, v8
+    vmov v8, v14
+    vpsllq v8, 37
+    vstore r6 + 912, v8
+    vmov v8, v14
+    vpsrlq v8, 37
+    vstore r6 + 928, v8
+    vmov v8, v14
+    vpslldq v8, 3
+    vstore r6 + 944, v8
+    vmov v8, v14
+    vpsrldq v8, 3
+    vstore r6 + 960, v8
+    vpshufd v8, v14, 0x1B
+    vstore r6 + 976, v8
+    vpshuflw v8, v14, 0x1B
+    vstore r6 + 992, v8
+    vpshufhw v8, v14, 0x1B
+    vstore r6 + 1008, v8
+    mov r0, r6
+    set r1, TV_BYTES
+    call a_fnv_raw
+    set r5, 1
+    set r1, TV_HASH
+    call a_same
+    mov r1, r5
+    set r0, T_ISA_VECTORS
+    call a_report
+
+    // 1l. Windows expects xmm6..xmm15 back unchanged from a callback
+    set r5, 1
+    cbwrap r7, a_cb_vectors
+    set r0, 6
+    vmovq v6, r0
+    set r0, 7
+    vmovq v7, r0
+    set r0, 8
+    vmovq v8, r0
+    set r0, 9
+    vmovq v9, r0
+    set r0, 10
+    vmovq v10, r0
+    set r0, 11
+    vmovq v11, r0
+    set r0, 12
+    vmovq v12, r0
+    set r0, 13
+    vmovq v13, r0
+    set r0, 14
+    vmovq v14, r0
+    set r0, 15
+    vmovq v15, r0
+    set r1, A_ARGBUF
+    callwinx r7, r1
+    vmovq r0, v6
+    set r1, 6
+    call a_same
+    vmovq r0, v7
+    set r1, 7
+    call a_same
+    vmovq r0, v8
+    set r1, 8
+    call a_same
+    vmovq r0, v9
+    set r1, 9
+    call a_same
+    vmovq r0, v10
+    set r1, 10
+    call a_same
+    vmovq r0, v11
+    set r1, 11
+    call a_same
+    vmovq r0, v12
+    set r1, 12
+    call a_same
+    vmovq r0, v13
+    set r1, 13
+    call a_same
+    vmovq r0, v14
+    set r1, 14
+    call a_same
+    vmovq r0, v15
+    set r1, 15
+    call a_same
+    mov r1, r5
+    set r0, T_ISA_CBVEC
+    call a_report
+    ret
+
+a_cb_vectors:
+    vpxor v6, v6
+    vpxor v7, v7
+    vpxor v8, v8
+    vpxor v9, v9
+    vpxor v10, v10
+    vpxor v11, v11
+    vpxor v12, v12
+    vpxor v13, v13
+    vpxor v14, v14
+    vpxor v15, v15
+    ret
+
 // ============================================================================
-// [2] SELF-HOSTING FIXED-POINT VERIFICATION
+// STARTING OTHER PROGRAMS
 // ============================================================================
-// a_run_proc(A_CMD_BUF) -> r0 = 1 if exited with code 0, else 0
-a_run_proc:
-    push r1
-    push r2
+
+// a_append_path(r0 = file name, r1 = dst_ram) -> appends "<scratch folder>\<file name>" in quotes;
+// r1 = end of the text
+a_append_path:
+    storeb [r1], '"'
+    inc r1
+    call a_join_path
+    storeb [r1], '"'
+    storeb [r1 + 1], 0
+    inc r1
+    ret
+
+// a_run(A_CMD_BUF) -> r0 = exit code (-1: it did not start, or it hung for 30 s and was stopped);
+// what it printed is in A_CAP, zero-terminated                                      clobbers r1, r2
+a_run:
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+    storeb [A_CAP], 0
+    set r0, A_F_OUT                // its output goes to a file it inherits
+    set r1, A_CMD_TMP
+    call a_join_path
+    stored [A_SECATTR + 0], 24
+    store [A_SECATTR + 8], 0
+    store [A_SECATTR + 16], 1      // bInheritHandle
+    ptr r0, [A_CMD_TMP]
+    set r1, 0xC0000000
+    set r2, 3
+    ptr r3, [A_SECATTR]
+    set r4, 2                      // CREATE_ALWAYS
+    set r5, 0x80
+    set r6, 0
+    sys 4
+    mov r4, r0                     // r4 = output file
+    set r5, -1                     // r5 = result
+    cmp r4, -1
+    je arn_done
     set r0, A_STARTUPINFO
     set r1, 0
     set r2, 128
     fillb r0, r1, r2
-    set r0, 104
-    stored [A_STARTUPINFO + 0], r0
-    set r0, A_PROCINFO
-    set r1, 0
-    set r2, 32
-    fillb r0, r1, r2
-
-    set r0, 0
-    store [A_ARGBUF + 0], r0       // lpApplicationName = NULL
+    stored [A_STARTUPINFO + 0], 104
+    stored [A_STARTUPINFO + 60], 0x100 // STARTF_USESTDHANDLES
+    store [A_STARTUPINFO + 88], r4
+    store [A_STARTUPINFO + 96], r4
+    store [A_ARGBUF + 0], 0        // CreateProcessA(NULL, command line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)
     ptr r0, [A_CMD_BUF]
-    store [A_ARGBUF + 8], r0       // lpCommandLine
-    set r0, 0
-    store [A_ARGBUF + 16], r0
-    store [A_ARGBUF + 24], r0
-    store [A_ARGBUF + 32], r0      // bInheritHandles = FALSE
-    store [A_ARGBUF + 40], r0      // dwCreationFlags = 0
-    store [A_ARGBUF + 48], r0
-    store [A_ARGBUF + 56], r0
+    store [A_ARGBUF + 8], r0
+    store [A_ARGBUF + 16], 0
+    store [A_ARGBUF + 24], 0
+    store [A_ARGBUF + 32], 1
+    store [A_ARGBUF + 40], 0
+    store [A_ARGBUF + 48], 0
+    store [A_ARGBUF + 56], 0
     ptr r0, [A_STARTUPINFO]
     store [A_ARGBUF + 64], r0
     ptr r0, [A_PROCINFO]
     store [A_ARGBUF + 72], r0
-
     load r0, [A_FP_CREATEPROC]
     set r1, A_ARGBUF
     callwinx r0, r1
-    cmp r0, 0
-    je arp_fail
-
-    load r0, [A_PROCINFO + 0]      // hProcess
-    set r1, 0xFFFFFFFF             // INFINITE
+    and r0, 0xFFFFFFFF
+    je arn_close
+    load r6, [A_PROCINFO + 0]      // r6 = process
+    mov r0, r6
+    set r1, 30000
     load r7, [A_FP_WAITOBJ]
     callwin r7
-
-    set r0, 99
-    stored [A_TMP0], r0
-    load r0, [A_PROCINFO + 0]
+    and r0, 0xFFFFFFFF
+    je arn_ended
+    mov r0, r6
+    set r1, 99
+    load r7, [A_FP_TERMINATE]
+    callwin r7
+    mov r0, r6
+    set r1, 5000
+    load r7, [A_FP_WAITOBJ]
+    callwin r7
+    jmp arn_output
+arn_ended:
+    mov r0, r6
     ptr r1, [A_TMP0]
     load r7, [A_FP_GETEXIT]
     callwin r7
-
-    load r0, [A_PROCINFO + 0]
+    loadd r5, [A_TMP0]
+arn_output:
+    mov r0, r6
     sys 5
     load r0, [A_PROCINFO + 8]
     sys 5
-
-    loadd r0, [A_TMP0]
-    cmp r0, 0
-    jne arp_fail
-    set r0, 1
-    pop r2
-    pop r1
+    mov r0, r4
+    ptr r1, [A_CAP]
+    set r2, A_CAP_MAX
+    set r3, 0
+    call read_at
+    storeb [r0 + A_CAP], 0
+arn_close:
+    mov r0, r4
+    sys 5
+arn_done:
+    mov r0, r5
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
     ret
-arp_fail:
-    set r0, 0
-    pop r2
-    pop r1
+
+// a_build(r3 = compiler, r4 = source, both as on a command line, r5 = output file in the scratch
+// folder) -> r0 = exit code                                                         clobbers r1, r2
+a_build:
+    set r1, A_CMD_BUF
+    mov r0, r3
+    call buf_append_str
+    set r0, A_CMD_BUILD
+    call buf_append_str
+    mov r0, r4
+    call buf_append_str
+    storeb [r1], ' '
+    inc r1
+    mov r0, r5
+    call a_append_path
+    jmp a_run
+
+// a_files_equal(r3, r4 = paths in RAM) -> r0 = 1 if both files hold the same bytes  clobbers r1, r2
+a_files_equal:
+    push r5
+    push r6
+    push r7
+    mov r0, r3
+    set r1, PATH_ANSI
+    call str_copy
+    call read_entire_file
+    mov r5, r0
+    mov r6, r1                     // r5, r6 = first file and its length
+    mov r0, r4
+    set r1, PATH_ANSI
+    call str_copy
+    call read_entire_file
+    mov r7, r0                     // r7 = second file
+    push 0
+    cmp r1, r6
+    jne afq_free
+    cmp r6, 0
+    je afq_free                    // empty or unreadable is not what anybody wants to see here
+    set r1, 0
+afq_byte:
+    peekb r0, r5 + r1
+    peekb r2, r7 + r1
+    cmp r0, r2
+    jne afq_free
+    inc r1
+    cmp r1, r6
+    jne afq_byte
+    pop r0
+    push 1
+afq_free:
+    mov r0, r5
+    call win_free
+    mov r0, r7
+    call win_free
+    pop r0
+    pop r7
+    pop r6
+    pop r5
     ret
 
-test_self_host:
+// a_delete(r0 = file name): deletes a file of the scratch folder                    clobbers r0, r1, r7
+a_delete:
+    set r1, A_CMD_TMP
+    call a_join_path
+    ptr r0, [A_CMD_TMP]
+    load r7, [A_FP_DELFILE]
+    callwin r7
+    ret
+
+// ============================================================================
+// WHERE LOOPS AND FUNCTIONS LIE
+// ============================================================================
+// The CPU gets a loop with one fetch per pass only if it lies within one 64-byte line; functions gain
+// as well. These have 20 to 48 bytes and awkward neighbours: left to chance, about half of them would
+// cross into a second line.
+test_loops:
+    set r6, 0                      // passes
+    set r7, 1                      // all right so far
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_0:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_0
+tlp_0e:
+    fnptr r0, tlp_0
+    fnptr r2, tlp_0e
+    call tlp_check
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_1:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_1
+tlp_1e:
+    fnptr r0, tlp_1
+    fnptr r2, tlp_1e
+    call tlp_check
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_2:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_2
+tlp_2e:
+    fnptr r0, tlp_2
+    fnptr r2, tlp_2e
+    call tlp_check
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_3:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_3
+tlp_3e:
+    fnptr r0, tlp_3
+    fnptr r2, tlp_3e
+    call tlp_check
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_4:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_4
+tlp_4e:
+    fnptr r0, tlp_4
+    fnptr r2, tlp_4e
+    call tlp_check
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_5:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_5
+tlp_5e:
+    fnptr r0, tlp_5
+    fnptr r2, tlp_5e
+    call tlp_check
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_6:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_6
+tlp_6e:
+    fnptr r0, tlp_6
+    fnptr r2, tlp_6e
+    call tlp_check
+    set r1, 3
+    raw 0x90, 0x90, 0x90, 0x90, 0x90
+tlp_7:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    add r1, -1
+    jne tlp_7
+tlp_7e:
+    fnptr r0, tlp_7
+    fnptr r2, tlp_7e
+    call tlp_check
+    call tfn_0
+    fnptr r0, tfn_0
+    fnptr r2, tfn_0e
+    call tlp_check
+    call tfn_1
+    fnptr r0, tfn_1
+    fnptr r2, tfn_1e
+    call tlp_check
+    call tfn_2
+    fnptr r0, tfn_2
+    fnptr r2, tfn_2e
+    call tlp_check
+    call tfn_3
+    fnptr r0, tfn_3
+    fnptr r2, tfn_3e
+    call tlp_check
+    call tfn_4
+    fnptr r0, tfn_4
+    fnptr r2, tfn_4e
+    call tlp_check
+    call tfn_5
+    fnptr r0, tfn_5
+    fnptr r2, tfn_5e
+    call tlp_check
+    set r0, T_ISA_LOOPS
+    set r1, 0
+    cmp r6, 30
+    cmove r1, r7
+    jmp a_report
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tfn_0:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    ret
+tfn_0e:
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tfn_1:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    ret
+tfn_1e:
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tfn_2:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    ret
+tfn_2e:
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tfn_3:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    ret
+tfn_3e:
+    raw 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+tfn_4:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    ret
+tfn_4e:
+    raw 0x90, 0x90, 0x90
+tfn_5:
+    raw 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0
+    inc r6
+    ret
+tfn_5e:
+tlp_check:                         // r0 = first byte, r2 = the byte behind the last one
+    dec r2
+    xor r0, r2
+    shr r0, 6
+    je tlp_ret
+    set r7, 0
+tlp_ret:
+    ret
+
+// ============================================================================
+// [2] THE COMPILER ITSELF
+// ============================================================================
+// Programs that must be refused: a part of the message, then the source. Every one of them was
+// accepted by v1.2, most of them compiled into something else than what they say.
+data CCR_01 = "Division by zero\0    set r0, 7\n    div r0, 0\n    halt 0\n"
+data CCR_02 = "Value does not fit in 8 bits\0bytes b = 1, 2, 999\n    halt 0\n"
+data CCR_03 = "Value does not fit in 8 bits\0    storeb [0x500], 0x1FF\n    halt 0\n"
+data CCR_04 = "Expected one \"quoted text\"\0data s = \"abc\" def\"\n    halt 0\n"
+data CCR_05 = "covers reserved 0x3FFFF0\0org 0x3FFFE0\ndata s = \"longer than the 16 bytes left here\"\n    halt 0\n"
+data CCR_06 = "leaves the 16 MiB RAM\0org 0x1000000\ndata s = \"outside\"\n    halt 0\n"
+data CCR_07 = "Address outside the 16 MiB RAM\0    load r0, [0x1000000C8]\n    halt 0\n"
+data CCR_08 = "Already defined with a different value: K\0const K = 1\nconst K = 2\n    halt K\n"
+data CCR_09 = "Already defined with a different value: s\0data s = \"one\"\ndata s = \"two\"\n    halt 0\n"
+data CCR_10 = "Duplicate label: a\0    jmp a\na:\n    halt 1\na:\n    halt 2\n"
+data CCR_11 = "Reserved name: __rt_printn\0    print 5\n    halt 0\n__rt_printn:\n    ret\n"
+data CCR_12 = "Empty operand\0    add r0,, 5\n    halt 0\n"
+data CCR_13 = "Wrong number of operands: add\0    add r0, 1, 2, 3\n    halt 0\n"
+data CCR_14 = "Wrong number of operands: ret\0    halt 0\n    ret r5\n"
+data CCR_15 = "Number does not fit in 64 bits\0    set r0, 99999999999999999999\n    halt 0\n"
+data CCR_16 = "Number does not fit in 64 bits\0    set r0, 0x1FFFFFFFFFFFFFFFF\n    halt 0\n"
+data CCR_17 = "Invalid character literal\0    set r0, 'ab'\n    halt 0\n"
+data CCR_18 = "Shift count must be 0..63\0    shl r0, 70\n    halt 0\n"
+data CCR_19 = "Unknown sys slot\0    sys 99\n    halt 0\n"
+data CCR_END = ""
+
+// Programs that must work: the output, then the source
+data CCA_01 = "first\nsecond\n\0data a = \"first\\n\"\nbytes nothing =\ndata b = \"second\\n\"\n    prints a\n    prints b\n    halt 0\n"
+data CCA_02 = "first\nsecond\n\0data a = \"first\\n\"\ndata nothing = \"\"\ndata b = \"second\\n\"\n    prints a\n    prints nothing\n    prints b\n    halt 0\n"
+data CCA_03 = "222\n\0    store [0x500], 111\n    store [0x508], 222\n    store [0x4F0], 333\n    set r1, 0x504\n    load r0, [r1 - 4 + 8]\n    print r0\n    halt 0\n"
+data CCA_04 = "-5\n\0const K = 5\n    set r0, -K\n    print r0\n    halt 0\n"
+data CCA_05 = "less\n\0data yes = \"less\\n\"\ndata no = \"not less\\n\"\n    set r1, 5\n    cmp r1, 9\n    set r0, 0\n    jl less\n    prints no\n    halt 0\nless:\n    prints yes\n    halt 0\n"
+data CCA_06 = "-9223372036854775808\n0xFFFFFFFFFFFFFFFF\n\0    set r0, 0x8000000000000000\n    print r0\n    printx -1\n    halt 0\n"
+data CCA_END = ""
+
+// Crashes in its fourth line; then what `stone run` has to say about it
+data CCX_SRC = "    set r1, 0x3000000\n    jmp a\n    nop\na:  store [r1 + 8], r0\n    halt 0\n"
+data CCX_SAY = "audit_cc.stone:4): Program crashed here: access violation\0store [r1 + 8], r0\0r1 = 0x3000000\0"
+// lstrlenA catches the error that this address causes: the program goes on, and nothing is to be said
+data CCQ_SRC = "data d = \"KERNEL32.dll\"\ndata f = \"lstrlenA\"\n    ptr r0, [d]\n    sys 9\n    ptr r1, [f]\n    sys 10\n    mov r6, r0\n    set r0, 16\n    callwin r6\n    and r0, 0xFF\n    print r0\n    halt 5\n"
+data CCQ_SAY = "0\n"
+data A_CMD_RUN = " run "
+
+data A_SHIPPED = "stone.stone\0stone.exe\0viewer\\stone_view.stone\0viewer\\stone-view.exe\0viewer\\stone_audit.stone\0viewer\\stone-audit.exe\0tools\\patcher.stone\0tools\\stone-patch.exe\0"
+
+// a_compile(r6 = source text in RAM) -> r0 = exit code; the program is audit_cc.exe, its path in
+// A_PATH_BUF2                                                                clobbers r1, r2, r3, r4, r5, r7
+a_compile:
+    set r0, A_F_CC_EXE
+    call a_delete
+    set r0, A_F_CC_EXE
+    set r1, A_PATH_BUF2
+    call a_join_path
+    set r0, A_F_CC_SRC
+    set r1, A_PATH_BUF
+    call a_join_path
+    mov r0, r6
+    call a_strlen
+    mov r2, r0
+    ptr r1, [r6]
+    set r0, A_PATH_BUF
+    call a_write_file
+    set r0, A_F_CC_SRC
+    set r1, A_OUT_BUF
+    call a_append_path
+    set r3, A_STONE_EXE
+    set r4, A_OUT_BUF
+    set r5, A_F_CC_EXE
+    jmp a_build
+
+// a_run_source -> r0 = exit code of `stone run` for the source that a_compile wrote      clobbers r1, r2
+a_run_source:
+    set r1, A_CMD_BUF
+    set r0, A_STONE_EXE
+    call buf_append_str
+    set r0, A_CMD_RUN
+    call buf_append_str
+    set r0, A_F_CC_SRC
+    call a_append_path
+    jmp a_run
+
+test_compiler:
     prints S_SEC_SH
+    set r0, A_STONE_EXE
+    call a_file_exists
+    mov r3, r0
+    set r0, A_STONE_SRC
+    call a_file_exists
+    and r0, r3
+    mov r1, r0
+    set r0, T_SH_MISSING
+    cmp r1, 1
+    jne a_report                   // started from the wrong folder: say so instead of failing everywhere
 
-    // Build paths: A_PATH_BUF = s1, A_PATH_BUF2 = s2
+    // 2a. stone.exe -> stage 1 -> stage 2
+    set r3, A_STONE_EXE
+    set r4, A_STONE_SRC
+    set r5, A_F_S1
+    call a_build
+    mov r6, r0
+    set r0, A_F_S1
+    set r1, A_OUT_BUF
+    call a_append_path
+    set r3, A_OUT_BUF
+    set r5, A_F_S2
+    call a_build
+    or r6, r0                      // both must have ended with 0
     set r0, A_F_S1
     set r1, A_PATH_BUF
     call a_join_path
     set r0, A_F_S2
     set r1, A_PATH_BUF2
     call a_join_path
-
-    // Run: stone.exe build stone.stone <s1>
-    set r1, A_CMD_BUF
-    set r0, A_STONE_EXE
-    call buf_append_str
-    set r0, A_CMD_BUILD
-    call buf_append_str
-    set r0, A_STONE_SRC
-    call buf_append_str
-    set r2, ' '
-    storeb [r1], r2
-    inc r1
-    set r2, '"'
-    storeb [r1], r2
-    inc r1
-    set r0, A_PATH_BUF
-    call buf_append_str
-    set r2, '"'
-    storeb [r1], r2
-    inc r1
-    storeb [r1], 0
-    call a_run_proc
-    cmp r0, 1
-    jne tsh_fail_no_files
-
-    // Run: "<s1>" build stone.stone "<s2>"
-    set r1, A_CMD_BUF
-    set r2, '"'
-    storeb [r1], r2
-    inc r1
-    set r0, A_PATH_BUF
-    call buf_append_str
-    set r2, '"'
-    storeb [r1], r2
-    inc r1
-    set r0, A_CMD_BUILD
-    call buf_append_str
-    set r0, A_STONE_SRC
-    call buf_append_str
-    set r2, ' '
-    storeb [r1], r2
-    inc r1
-    set r2, '"'
-    storeb [r1], r2
-    inc r1
-    set r0, A_PATH_BUF2
-    call buf_append_str
-    set r2, '"'
-    storeb [r1], r2
-    inc r1
-    storeb [r1], 0
-    call a_run_proc
-    cmp r0, 1
-    jne tsh_fail_no_files
-
-    // Read both binaries via read_entire_file (uses PATH_ANSI)
-    set r0, A_PATH_BUF
-    set r1, PATH_ANSI
-    call str_copy
-    call read_entire_file
-    store [A_TMP1], r0             // buf1
-    store [A_TMP2], r1             // len1
-
-    set r0, A_PATH_BUF2
-    set r1, PATH_ANSI
-    call str_copy
-    call read_entire_file
-    store [A_TMP3], r0             // buf2
-    store [A_TMP4], r1             // len2
-
-    set r5, 0                      // ok flag
-    load r2, [A_TMP1]
-    cmp r2, 0
-    je tsh_cmp_done
-    load r3, [A_TMP3]
-    cmp r3, 0
-    je tsh_cmp_done
-    load r4, [A_TMP2]
-    load r6, [A_TMP4]
-    cmp r4, r6
-    jne tsh_cmp_done
-    cmp r4, 1000
-    jl tsh_cmp_done
-    // Byte-for-byte compare
-    set r7, 0
-tsh_byte_lp:
-    cmp r7, r4
-    jge tsh_match
-    mov r0, r2
-    add r0, r7
-    peekb r0, r0
-    mov r1, r3
-    add r1, r7
-    peekb r1, r1
-    cmp r0, r1
-    jne tsh_cmp_done
-    inc r7
-    jmp tsh_byte_lp
-tsh_match:
-    set r5, 1
-    mov r0, r2
-    mov r1, r4
-    call a_fnv_raw
-    store [A_TMP5], r0
-
-tsh_cmp_done:
-    load r0, [A_TMP1]
-    call win_free
-    load r0, [A_TMP3]
-    call win_free
-    // Clean up temp stage exes
-    ptr r0, [A_PATH_BUF]
-    load r7, [A_FP_DELFILE]
-    callwin r7
-    ptr r0, [A_PATH_BUF2]
-    load r7, [A_FP_DELFILE]
-    callwin r7
-
-    set r0, T_SH_FP
-    mov r1, r5
-    call a_report
-    ret
-
-tsh_fail_no_files:
-    ptr r0, [A_PATH_BUF]
-    load r7, [A_FP_DELFILE]
-    callwin r7
-    ptr r0, [A_PATH_BUF2]
-    load r7, [A_FP_DELFILE]
-    callwin r7
-    set r0, T_SH_FP
+    set r3, A_PATH_BUF
+    set r4, A_PATH_BUF2
+    call a_files_equal
     set r1, 0
+    cmp r6, 0
+    cmove r1, r0
+    set r0, T_SH_FP
     call a_report
-    ret
+
+    // 2b. The programs in the folder belong to the sources in the folder
+    set r6, A_SHIPPED              // r6 = source, then program
+tcm_shipped:
+    loadb r0, [r6]
+    cmp r0, 0
+    je tcm_reject
+    mov r4, r6
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    mov r0, r4
+    call a_file_exists
+    mov r3, r0
+    mov r0, r6
+    call a_file_exists
+    and r0, r3
+    je tcm_shipped_next            // only part of the project is here
+    set r3, A_STONE_EXE
+    set r5, A_F_S1
+    call a_build
+    mov r5, r0
+    set r3, A_PATH_BUF
+    mov r4, r6
+    call a_files_equal
+    push r0
+    mov r0, r6
+    set r1, A_OUT_BUF
+    call buf_append_str
+    set r0, T_SHIPPED
+    call buf_append_str
+    pop r0
+    set r1, 0
+    cmp r5, 0
+    cmove r1, r0
+    set r0, A_OUT_BUF
+    call a_report
+tcm_shipped_next:
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    jmp tcm_shipped
+
+    // 2c. Refused with exit code 1, a message that names file and reason, and without a program
+tcm_reject:
+    set r6, CCR_01
+    store [A_TMP1], 1              // all right so far
+tcm_reject_next:
+    loadb r0, [r6]
+    cmp r0, 0
+    je tcm_rejected
+    store [A_TMP2], r6             // the message
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    call a_compile
+    mov r4, r0
+    set r0, A_CAP
+    load r1, [A_TMP2]
+    call a_contains
+    mov r5, r0
+    set r0, A_CAP
+    set r1, A_F_CC_SRC
+    call a_contains
+    and r5, r0
+    set r0, A_PATH_BUF2
+    call a_file_exists
+    xor r0, 1
+    and r5, r0
+    set r1, 0
+    cmp r4, 1
+    cmove r1, r5
+    cmp r1, 1
+    je tcm_reject_skip
+    load r0, [A_TMP2]              // names the message that did not come
+    call a_report
+    store [A_TMP1], 0
+tcm_reject_skip:
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    jmp tcm_reject_next
+tcm_rejected:
+    set r0, T_CC_REJECT
+    load r1, [A_TMP1]
+    call a_report
+
+    // 2d. Compiled, run, and the right thing printed
+    set r6, CCA_01
+    store [A_TMP1], 1
+tcm_accept_next:
+    loadb r0, [r6]
+    cmp r0, 0
+    je tcm_accepted
+    store [A_TMP2], r6             // the output
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    call a_compile
+    mov r4, r0
+    set r0, A_F_CC_EXE
+    set r1, A_CMD_BUF
+    call a_append_path
+    call a_run
+    or r4, r0                      // both exit codes must be 0
+    set r0, A_CAP
+    load r1, [A_TMP2]
+    call a_str_eq
+    set r1, 0
+    cmp r4, 0
+    cmove r1, r0
+    cmp r1, 1
+    je tcm_accept_skip
+    load r0, [A_TMP2]
+    call a_report
+    store [A_TMP1], 0
+tcm_accept_skip:
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    jmp tcm_accept_next
+tcm_accepted:
+    set r0, T_CC_ACCEPT
+    load r1, [A_TMP1]
+    call a_report
+
+    // 2e. A program that crashes says where
+    set r0, 2                      // SEM_NOGPFAULTERRORBOX: Windows need not collect a report on it
+    load r7, [A_FP_ERRMODE]
+    callwin r7
+    set r6, CCX_SRC
+    call a_compile
+    mov r4, r0
+    call a_run_source
+    mov r5, r0
+    set r6, CCX_SAY
+tcm_crash_say:
+    set r0, A_CAP
+    mov r1, r6
+    call a_contains
+    xor r0, 1
+    or r4, r0                      // r4 = 0: compiled, and every part was there
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    loadb r0, [r6]
+    cmp r0, 0
+    jne tcm_crash_say
+    xor r5, 0xC0000005
+    or r4, r5
+    set r6, CCQ_SRC
+    push r4
+    call a_compile
+    pop r4
+    or r4, r0
+    call a_run_source
+    xor r0, 5
+    or r4, r0
+    set r0, A_CAP
+    set r1, CCQ_SAY
+    call a_str_eq
+    set r1, 0
+    cmp r4, 0
+    cmove r1, r0
+    set r0, T_CC_CRASH
+    call a_report
+    set r0, A_F_S1
+    call a_delete
+    set r0, A_F_S2
+    call a_delete
+    set r0, A_F_CC_SRC
+    call a_delete
+    set r0, A_F_CC_EXE
+    jmp a_delete
 
 // ============================================================================
-// PURE-STONE SYNTHETIC MEDIA GENERATORS (BMP-24, BMP-32, PPM, QOI)
+// SYNTHETIC MEDIA, written by plain scalar code
 // ============================================================================
-// a_gen_ref_pixels(r0 = w, r1 = h) -> fills A_REF_BUF BGRA, returns FNV-1a in r0
+
+// a_new_picture(r0 = w, r1 = h) -> r0 = new, empty A_REF_BUF of that size (the old one is freed)
+a_new_picture:
+    push r1
+    push r2
+    mov r2, r0
+    mul r2, r1
+    load r0, [A_REF_BUF]
+    call win_free
+    lea r0, r2*4 + 64
+    call win_alloc
+    store [A_REF_BUF], r0
+    pop r2
+    pop r1
+    ret
+
+// a_gen_ref_pixels(r0 = w, r1 = h): the reference picture in A_REF_BUF: gradients, blocks with few
+// colours, plain sky. Its pixels are the same in every version of this program
 a_gen_ref_pixels:
     push r2
     push r3
@@ -1363,86 +2636,55 @@ a_gen_ref_pixels:
     push r7
     store [A_TMP1], r0             // w
     store [A_TMP2], r1             // h
-    mov r0, r0
-    mul r0, r1
-    shl r0, 2
-    call win_alloc
-    store [A_REF_BUF], r0
-    mov r7, r0                     // dst ptr
-
-    set r4, 0                      // y
-agr_y:
-    load r0, [A_TMP2]
-    cmp r4, r0
-    jge agr_done
-    set r5, 0                      // x
-agr_x:
-    load r0, [A_TMP1]
-    cmp r5, r0
-    jge agr_ny
-    // Pattern exercising QOI RUN, INDEX, DIFF, LUMA, RGB:
-    cmp r4, 60
-    jge agr_chk
-    cmp r5, 200
-    jge agr_chk
-    set r0, 0xFF28B4F0             // solid sky run (R=40, G=180, B=240)
-    jmp agr_emit
-agr_chk:
-    mov r1, r5
-    shr r1, 5
-    mov r2, r4
-    shr r2, 5
-    add r1, r2
-    and r1, 1
-    cmp r1, 0
-    je agr_alt
-    // Smooth gradient + XOR blue
-    mov r1, r5
-    mul r1, 255
-    load r6, [A_TMP1]
-    udiv r1, r6                    // R
-    mov r2, r4
-    mul r2, 255
-    load r6, [A_TMP2]
-    udiv r2, r6                    // G
-    mov r3, r5
-    xor r3, r4
-    and r3, 0xFF                   // B
-    jmp agr_pack
-agr_alt:
-    mov r1, r5
+    call a_new_picture
+    mov r7, r0                     // r7 = destination
+    set r4, 0                      // r4 = y
+agr_row:
+    set r5, 0                      // r5 = x
+agr_px:
+    mov r1, r5                     // red rises to the right, green downwards, blue is x xor y
     mul r1, 255
     load r6, [A_TMP1]
     udiv r1, r6
-    and r1, 0xF8                   // R quantized
     mov r2, r4
     mul r2, 255
     load r6, [A_TMP2]
     udiv r2, r6
-    and r2, 0xF8                   // G quantized
-    set r3, 128                    // B const
+    mov r3, r5
+    xor r3, r4
+    and r3, 255
+    mov r0, r5                     // every other block of 32 x 32 pixels has few colours
+    shr r0, 5
+    mov r6, r4
+    shr r6, 5
+    add r0, r6
+    and r0, 1
+    jne agr_pack
+    and r1, 0xF8
+    and r2, 0xF8
+    set r3, 128
 agr_pack:
     shl r1, 16
     shl r2, 8
-    set r0, 0xFF000000
-    or r0, r1
-    or r0, r2
-    or r0, r3
-agr_emit:
-    poked r7, r0
+    or r3, r1
+    or r3, r2
+    or r3, 0xFF000000
+    cmp r4, 60                     // sky
+    jge agr_store
+    cmp r5, 200
+    jge agr_store
+    set r3, 0xFF28B4F0
+agr_store:
+    poked r7, r3
     add r7, 4
     inc r5
-    jmp agr_x
-agr_ny:
+    load r0, [A_TMP1]
+    cmp r5, r0
+    jne agr_px
     inc r4
-    jmp agr_y
-agr_done:
-    load r0, [A_REF_BUF]
-    load r1, [A_TMP1]
-    load r2, [A_TMP2]
-    mul r1, r2
-    shl r1, 2
-    call a_fnv_raw
+    load r0, [A_TMP2]
+    cmp r4, r0
+    jne agr_row
     pop r7
     pop r6
     pop r5
@@ -1451,7 +2693,143 @@ agr_done:
     pop r2
     ret
 
-// a_encode_bmp24(r0 = w, r1 = h) -> allocates & fills A_ENC_BUF/A_ENC_LEN
+// a_gen_walk(r0 = w, r1 = h): a picture in A_REF_BUF whose neighbouring pixels are equal, close, alike
+// in brightness, unrelated or repeated, so that a QOI file of it has every kind of chunk
+a_gen_walk:
+    push r2
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+    mov r6, r0
+    mul r6, r1                     // r6 = pixels left
+    call a_new_picture
+    mov r7, r0                     // r7 = destination
+    set r5, 0                      // r5 = pixels done
+    set r4, 0xFF102030             // r4 = colour
+agw_px:
+    call a_rand
+    mov r3, r0                     // r3 = random bits
+    and r0, 7
+    cmp r0, 2
+    jb agw_store                   // the same colour again
+    cmp r0, 6
+    jae agw_repeat
+    cmp r0, 5
+    je agw_new
+    cmp r0, 4
+    je agw_luma
+    mov r0, r3                     // red, green and blue change by -2..1
+    shr r0, 8
+    and r0, 3
+    lea r1, r0 - 2
+    mov r0, r3
+    shr r0, 10
+    and r0, 3
+    lea r2, r0 - 2
+    shr r3, 12
+    and r3, 3
+    sub r3, 2
+    jmp agw_change
+agw_luma:                          // green by -32..31, the others by -8..7 more
+    mov r2, r3
+    shr r2, 8
+    and r2, 63
+    sub r2, 32
+    mov r1, r3
+    shr r1, 14
+    and r1, 15
+    lea r1, r1 + r2 - 8
+    shr r3, 18
+    and r3, 15
+    lea r3, r3 + r2 - 8
+agw_change:
+    mov r0, r4
+    shr r0, 16
+    add r1, r0
+    and r1, 255
+    mov r0, r4
+    shr r0, 8
+    add r2, r0
+    and r2, 255
+    add r3, r4
+    and r3, 255
+    mov r4, r1
+    shl r4, 8
+    or r4, r2
+    shl r4, 8
+    or r4, r3
+    jmp agw_opaque
+agw_new:
+    mov r4, r3
+    shr r4, 40
+agw_opaque:
+    and r4, 0xFFFFFF
+    or r4, 0xFF000000
+    jmp agw_store
+agw_repeat:                        // one of the last 16 colours
+    shr r3, 8
+    and r3, 15
+    inc r3
+    cmp r3, r5
+    ja agw_store
+    shl r3, 2
+    mov r0, r7
+    sub r0, r3
+    peekd r4, r0
+agw_store:
+    poked r7, r4
+    add r7, 4
+    inc r5
+    dec r6
+    jne agw_px
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    pop r2
+    ret
+
+// a_encode(r2 = format, r3 = w, r4 = h): writes the picture in A_REF_BUF as a file to A_ENC_BUF, A_ENC_LEN
+//   0 = BMP-24, 1 = BMP-32, 2 = PPM, 3 = QOI, 4 = PNG
+a_encode:
+    mov r0, r3
+    mov r1, r4
+    cmp r2, 1
+    jb a_encode_bmp24
+    je a_encode_bmp32
+    cmp r2, 3
+    jb a_encode_ppm
+    je a_encode_qoi
+    jmp a_encode_png
+
+// a_new_bmp(r0 = w, r1 = h, negative: rows run top-down, r2 = bits per pixel, r3 = pixel bytes)
+//   -> r0 = where the pixels of the new file go
+a_new_bmp:
+    push r4
+    push r5
+    mov r4, r0
+    lea r5, r3 + 54
+    store [A_ENC_LEN], r5
+    lea r0, r5 + 64
+    call win_alloc                 // filled with zeros
+    store [A_ENC_BUF], r0
+    pokew r0, 0x4D42               // "BM"
+    poked r0 + 2, r5
+    poked r0 + 10, 54
+    poked r0 + 14, 40
+    poked r0 + 18, r4
+    poked r0 + 22, r1
+    pokew r0 + 26, 1
+    pokew r0 + 28, r2
+    add r0, 54
+    pop r5
+    pop r4
+    ret
+
+// a_encode_bmp24(r0 = w, r1 = h): bottom-up, rows padded to 4 bytes
 a_encode_bmp24:
     push r2
     push r3
@@ -1459,93 +2837,35 @@ a_encode_bmp24:
     push r5
     push r6
     push r7
-    store [A_TMP1], r0             // w
-    store [A_TMP2], r1             // h
-    mov r2, r0
-    mul r2, 3
-    add r2, 3
-    and r2, -4                     // stride
-    store [A_TMP3], r2
-    mov r3, r2
-    mul r3, r1                     // img_size
-    add r3, 54                     // total_size
-    store [A_ENC_LEN], r3
-    mov r0, r3
-    add r0, 64
-    call win_alloc
-    store [A_ENC_BUF], r0
-    mov r6, r0
-    // VirtualAlloc returns zero-initialized memory; fill 54B BMP header
-    set r1, 0x4D42
-    pokew r6, r1
+    mov r4, r0                     // r4 = width
+    mov r5, r1                     // r5 = rows left
+    lea r7, r0 + r0*2 + 3
+    and r7, -4                     // r7 = bytes per row
+    mov r3, r7
+    mul r3, r1
+    set r2, 24
+    call a_new_bmp
+    mov r6, r0                     // r6 = row in the file
+eb24_row:
+    dec r5
+    mov r1, r5
+    mul r1, r4
+    load r0, [A_REF_BUF]
+    lea r1, r0 + r1*4              // r1 = source
     mov r0, r6
-    add r0, 2
-    load r1, [A_ENC_LEN]
-    poked r0, r1
-    mov r0, r6
-    add r0, 10
-    set r1, 54
-    poked r0, r1
-    mov r0, r6
-    add r0, 14
-    set r1, 40
-    poked r0, r1
-    mov r0, r6
-    add r0, 18
-    load r1, [A_TMP1]
-    poked r0, r1
-    mov r0, r6
-    add r0, 22
-    load r1, [A_TMP2]              // positive = bottom-up
-    poked r0, r1
-    mov r0, r6
-    add r0, 26
-    set r1, 1
-    pokew r0, r1
-    mov r0, r6
-    add r0, 28
-    set r1, 24
-    pokew r0, r1
-
-    set r4, 0                      // file y = 0..h-1
-eb24_y:
-    load r0, [A_TMP2]
-    cmp r4, r0
-    jge eb24_dn
-    // src_y = h - 1 - y
-    dec r0
-    sub r0, r4
-    load r1, [A_TMP1]
-    mul r0, r1
-    shl r0, 2
-    load r5, [A_REF_BUF]
-    add r5, r0                     // src row ptr
-    // dst row ptr = buf + 54 + y * stride
-    load r2, [A_TMP3]
-    mov r0, r4
-    mul r0, r2
-    add r0, 54
-    add r0, r6                     // dst row ptr
-    load r3, [A_TMP1]              // rem px
-eb24_x:
-    cmp r3, 0
-    je eb24_ny
-    peekd r7, r5                   // 0xFFRRGGBB
-    pokeb r0, r7                   // B
-    inc r0
-    shr r7, 8
-    pokeb r0, r7                   // G
-    inc r0
-    shr r7, 8
-    pokeb r0, r7                   // R
-    inc r0
-    add r5, 4
-    dec r3
-    jmp eb24_x
-eb24_ny:
-    inc r4
-    jmp eb24_y
-eb24_dn:
+    mov r2, r4
+eb24_px:
+    peekd r3, r1
+    pokew r0, r3
+    shr r3, 16
+    pokeb r0 + 2, r3
+    add r1, 4
+    add r0, 3
+    dec r2
+    jne eb24_px
+    add r6, r7
+    cmp r5, 0
+    jne eb24_row
     pop r7
     pop r6
     pop r5
@@ -1554,162 +2874,76 @@ eb24_dn:
     pop r2
     ret
 
-// a_encode_bmp32(r0 = w, r1 = h) -> allocates & fills A_ENC_BUF/A_ENC_LEN
+// a_encode_bmp32(r0 = w, r1 = h): top-down
 a_encode_bmp32:
     push r2
     push r3
-    push r4
-    mov r2, r0
-    mul r2, r1
-    shl r2, 2                      // img_size
-    mov r3, r2
-    add r3, 54
-    store [A_ENC_LEN], r3
-    push r0
-    push r1
-    push r2
-    mov r0, r3
-    add r0, 64
-    call win_alloc
-    store [A_ENC_BUF], r0
-    mov r4, r0
-    pop r2
-    pop r1
-    pop r0
-    set r3, 0x4D42
-    pokew r4, r3
-    push r4
-    add r4, 2
-    load r3, [A_ENC_LEN]
-    poked r4, r3
-    add r4, 8
-    set r3, 54
-    poked r4, r3
-    add r4, 4
-    set r3, 40
-    poked r4, r3
-    add r4, 4
-    poked r4, r0
-    add r4, 4
-    neg r1                         // negative = top-down!
-    poked r4, r1
-    add r4, 4
-    set r3, 1
-    pokew r4, r3
-    add r4, 2
-    set r3, 32
-    pokew r4, r3
-    pop r4
-    add r4, 54
-    load r0, [A_REF_BUF]
-    vcopy4 r4, r0, r2
-    pop r4
+    mov r3, r0
+    mul r3, r1
+    shl r3, 2
+    neg r1
+    set r2, 32
+    call a_new_bmp
+    load r1, [A_REF_BUF]
+    vcopy4 r0, r1, r3
     pop r3
     pop r2
     ret
 
-// a_encode_ppm(r0 = w, r1 = h) -> allocates & fills A_ENC_BUF/A_ENC_LEN
+data S_PPM_HEAD = "P6\n# S\n"
+data S_PPM_TAIL = "\n255\n"
+
+// a_encode_ppm(r0 = w, r1 = h): with a comment in the header
 a_encode_ppm:
     push r2
     push r3
     push r4
     push r5
-    push r6
-    push r7
-    store [A_TMP1], r0
-    store [A_TMP2], r1
-    mov r2, r0
-    mul r2, r1                     // total_px
-    store [A_TMP3], r2
-    mov r3, r2
-    mul r3, 3
-    add r3, 128                    // header headroom
-    mov r0, r3
+    mov r4, r0
+    mov r5, r1
+    mov r3, r0
+    mul r3, r1                     // r3 = pixels left
+    lea r0, r3 + r3*2 + 128
     call win_alloc
     store [A_ENC_BUF], r0
-    // Format header in A_OUT_BUF: "P6\n# Stone\n<w> <h>\n255\n"
+    set r0, S_PPM_HEAD
     set r1, A_OUT_BUF
-    set r2, 'P'
-    storeb [r1], r2
-    inc r1
-    set r2, '6'
-    storeb [r1], r2
-    inc r1
-    set r2, 10
-    storeb [r1], r2
-    inc r1
-    set r2, '#'
-    storeb [r1], r2
-    inc r1
-    set r2, ' '
-    storeb [r1], r2
-    inc r1
-    set r2, 'S'
-    storeb [r1], r2
-    inc r1
-    set r2, 10
-    storeb [r1], r2
-    inc r1
-    load r0, [A_TMP1]
+    call buf_append_str
+    mov r0, r4
     call buf_append_uint
-    set r2, ' '
-    storeb [r1], r2
+    storeb [r1], ' '
     inc r1
-    load r0, [A_TMP2]
+    mov r0, r5
     call buf_append_uint
-    set r2, 10
-    storeb [r1], r2
-    inc r1
-    set r2, '2'
-    storeb [r1], r2
-    inc r1
-    set r2, '5'
-    storeb [r1], r2
-    inc r1
-    set r2, '5'
-    storeb [r1], r2
-    inc r1
-    set r2, 10
-    storeb [r1], r2
-    inc r1
-    mov r4, r1
-    sub r4, A_OUT_BUF              // hdr_len
-    load r6, [A_ENC_BUF]
-    ptr r5, [A_OUT_BUF]
-    vcopy4 r6, r5, r4
-    add r6, r4                     // dst rgb ptr
-    load r5, [A_REF_BUF]           // src bgra ptr
-    load r3, [A_TMP3]              // rem px
-eppm_lp:
-    cmp r3, 0
-    je eppm_dn
-    peekd r7, r5                   // 0xFFRRGGBB
-    mov r0, r7
-    shr r0, 16
-    pokeb r6, r0                   // R
-    inc r6
-    mov r0, r7
+    set r0, S_PPM_TAIL
+    call buf_append_str
+    lea r4, r1 - A_OUT_BUF         // r4 = length of the header
+    load r2, [A_ENC_BUF]
+    ptr r1, [A_OUT_BUF]
+    vcopy4 r2, r1, r4
+    lea r0, r3 + r3*2
+    add r0, r4
+    store [A_ENC_LEN], r0
+    add r2, r4                     // r2 = destination
+    load r1, [A_REF_BUF]
+eppm_px:
+    peekd r0, r1
+    bswapd r0                      // A R G B -> B G R A, as bytes
     shr r0, 8
-    pokeb r6, r0                   // G
-    inc r6
-    pokeb r6, r7                   // B
-    inc r6
-    add r5, 4
+    pokew r2, r0
+    shr r0, 16
+    pokeb r2 + 2, r0
+    add r1, 4
+    add r2, 3
     dec r3
-    jmp eppm_lp
-eppm_dn:
-    load r0, [A_ENC_BUF]
-    sub r6, r0
-    store [A_ENC_LEN], r6
-    pop r7
-    pop r6
+    jne eppm_px
     pop r5
     pop r4
     pop r3
     pop r2
     ret
 
-// a_encode_qoi(r0 = w, r1 = h) -> spec-compliant lossless QOI encoder in pure Stone!
+// a_encode_qoi(r0 = w, r1 = h): runs, index and RGB chunks; with A_QOI_ALL = 1 also DIFF and LUMA
 a_encode_qoi:
     push r2
     push r3
@@ -1717,197 +2951,43 @@ a_encode_qoi:
     push r5
     push r6
     push r7
-    store [A_TMP1], r0             // w
-    store [A_TMP2], r1             // h
-    mov r2, r0
-    mul r2, r1                     // total_px
-    store [A_TMP3], r2
-    // Worst-case size: 14 + total_px*5 + 8
-    mov r0, r2
-    mul r0, 5
-    add r0, 128
+    mov r5, r0
+    mul r5, r1                     // r5 = pixels left
+    push r0
+    lea r0, r5 + r5*4 + 128
     call win_alloc
     store [A_ENC_BUF], r0
-    mov r7, r0                     // dst ptr
-
-    // Write 14-byte header
-    set r1, 0x66696F71             // "qoif"
-    poked r7, r1
-    add r7, 4
-    load r0, [A_TMP1]
-    call bswap32
-    poked r7, r0
-    add r7, 4
-    load r0, [A_TMP2]
-    call bswap32
-    poked r7, r0
-    add r7, 4
-    set r1, 3                      // channels=3 (RGB)
-    pokeb r7, r1
-    inc r7
-    set r1, 0                      // colorspace=0 (sRGB)
-    pokeb r7, r1
-    inc r7
-
-    // Zero QOI_INDEX (256B)
+    mov r7, r0                     // r7 = destination
+    pop r0
+    poked r7, 0x66696F71           // "qoif"
+    bswapd r0
+    poked r7 + 4, r0
+    bswapd r1
+    poked r7 + 8, r1
+    pokew r7 + 12, 3               // 3 channels, sRGB
+    add r7, 14
     set r0, QOI_INDEX
     set r1, 0
-    set r2, 256
-    fillb r0, r1, r2
-
-    load r6, [A_REF_BUF]           // src ptr
-    load r5, [A_TMP3]              // remaining px
-    set r0, 0                      // pr = 0
-    set r1, 0                      // pg = 0
-    set r2, 0                      // pb = 0
-    set r3, 0                      // run = 0
-    set r4, 0xFF000000             // prev packed BGRA
-
-eqoi_lp:
-    cmp r5, 0
-    jle eqoi_end
-    peekd r4, r6                   // cur packed 0xFFRRGGBB
-    // Compare with prev packed (rebuild prev in A_TMP4)
-    push r0
-    push r1
-    push r2
-    shl r0, 16
-    shl r1, 8
-    or r0, r1
-    or r0, r2
-    set r1, 0xFF000000
-    or r0, r1
-    store [A_TMP4], r0
-    pop r2
-    pop r1
-    pop r0
-
-    push r0
-    load r0, [A_TMP4]
-    cmp r4, r0
-    pop r0
-    jne eqoi_not_eq
+    set r2, 32
+    fillq r0, r1, r2
+    load r6, [A_REF_BUF]           // r6 = source
+    set r4, 0xFF000000             // r4 = colour before
+    set r3, 0                      // r3 = length of the current run
+eq_px:
+    peekd r0, r6                   // r0 = colour
+    add r6, 4
+    cmp r0, r4
+    jne eq_new
     inc r3
     cmp r3, 62
-    je eqoi_flush_run
-    cmp r5, 1
-    je eqoi_flush_run
-    jmp eqoi_next
-eqoi_flush_run:
-    mov r4, r3
-    dec r4
-    or r4, 0xC0
-    pokeb r7, r4
-    inc r7
-    set r3, 0
-    jmp eqoi_next
-
-eqoi_not_eq:
-    cmp r3, 0
-    je eqoi_no_run
-    push r4
-    mov r4, r3
-    dec r4
-    or r4, 0xC0
-    pokeb r7, r4
-    inc r7
-    set r3, 0
-    pop r4
-eqoi_no_run:
-    // Unpack cur R, G, B into A_TMP0..2? Better: keep pr,pg,pb saved on stack? Use A_TMP4/5
-    push r3                        // save run=0
-    push r0                        // pr
-    push r1                        // pg
-    push r2                        // pb
-    mov r0, r4
-    shr r0, 16
-    and r0, 0xFF                   // cr
-    mov r1, r4
-    shr r1, 8
-    and r1, 0xFF                   // cg
-    mov r2, r4
-    and r2, 0xFF                   // cb
-    // hash = (cr*3 + cg*5 + cb*7 + 255*11) & 63
-    mov r3, r0
-    mul r3, 3
-    push r1
-    mul r1, 5
-    add r3, r1
-    pop r1
-    push r2
-    mul r2, 7
-    add r3, r2
-    pop r2
-    add r3, 2805
-    and r3, 63
-    shl r3, 2
-    add r3, QOI_INDEX
-    loadd r3, [r3]
-    cmp r3, r4
-    jne eqoi_miss
-    // INDEX hit!
-    mov r3, r0
-    mul r3, 3
-    push r1
-    mul r1, 5
-    add r3, r1
-    pop r1
-    push r2
-    mul r2, 7
-    add r3, r2
-    pop r2
-    add r3, 2805
-    and r3, 63
-    pokeb r7, r3
-    inc r7
-    jmp eqoi_upd
-eqoi_miss:
-    // Store in QOI_INDEX[hash]
-    mov r3, r0
-    mul r3, 3
-    push r1
-    mul r1, 5
-    add r3, r1
-    pop r1
-    push r2
-    mul r2, 7
-    add r3, r2
-    pop r2
-    add r3, 2805
-    and r3, 63
-    shl r3, 2
-    add r3, QOI_INDEX
-    stored [r3], r4
-    // Emit QOI_OP_RGB (0xFE, R, G, B) — valid spec-compliant lossless encoding!
-    set r3, 0xFE
-    pokeb r7, r3
-    inc r7
-    pokeb r7, r0
-    inc r7
-    pokeb r7, r1
-    inc r7
-    pokeb r7, r2
-    inc r7
-eqoi_upd:
-    // Discard old pr,pg,pb & set pr=cr, pg=cg, pb=cb
-    add r3, 0
-    pop r3                         // old pb
-    pop r3                         // old pg
-    pop r3                         // old pr
-    pop r3                         // run=0
-eqoi_next:
-    add r6, 4
+    jne eq_next
+    call eq_run
+eq_next:
     dec r5
-    jmp eqoi_lp
-
-eqoi_end:
-    // 8-byte QOI end marker: 00 00 00 00 00 00 00 01
-    set r0, 0
-    poked r7, r0
-    add r7, 4
-    set r0, 0x01000000
-    poked r7, r0
-    add r7, 4
+    jne eq_px
+    call eq_run
+    pokeq r7, 0x0100000000000000   // end marker
+    add r7, 8
     load r0, [A_ENC_BUF]
     sub r7, r0
     store [A_ENC_LEN], r7
@@ -1919,837 +2999,1935 @@ eqoi_end:
     pop r2
     ret
 
-// ============================================================================
-// [3] BIT-EXACT DECODER, ODD-DIMENSION, WIC & GPU NV12 TESTS
-// ============================================================================
-a_chk_dec_match:
-    // r0 = expected_w, r1 = expected_h, r2 = expected_chk -> returns r0 = 1 match, 0 mismatch
-    push r1
+eq_run:                            // writes the run, if there is one
+    cmp r3, 0
+    je eq_no_run
+    add r3, 0xBF
+    pokeb r7, r3
+    inc r7
+    set r3, 0
+eq_no_run:
+    ret
+
+eq_new:
+    call eq_run
+    mov r1, r0                     // hash = (R * 3 + G * 5 + B * 7 + A * 11) mod 64
+    shr r1, 16
+    and r1, 255
+    mul r1, 3
+    mov r2, r0
+    shr r2, 8
+    and r2, 255
+    mul r2, 5
+    add r1, r2
+    mov r2, r0
+    and r2, 255
+    mul r2, 7
+    lea r1, r1 + r2 + 2805
+    and r1, 63
+    loadd r2, [r1*4 + QOI_INDEX]
+    cmp r2, r0
+    je eq_index
+    stored [r1*4 + QOI_INDEX], r0
+    load r1, [A_QOI_ALL]
+    cmp r1, 0
+    jne eq_small
+eq_rgb:
+    pokeb r7, 0xFE
+    mov r1, r0
+    bswapd r1
+    shr r1, 8                      // R, G, B
+    poked r7 + 1, r1
+    add r7, 4
+    mov r4, r0
+    jmp eq_next
+eq_index:
+    pokeb r7, r1
+    inc r7
+    mov r4, r0
+    jmp eq_next
+
+eq_small:                          // r0 = colour, r4 = the one before
+    push r3
+    mov r1, r0
+    shr r1, 16
+    mov r3, r4
+    shr r3, 16
+    sub r1, r3
+    shl r1, 56
+    sar r1, 56                     // r1 = change of red, -128..127
+    mov r2, r0
+    shr r2, 8
+    mov r3, r4
+    shr r3, 8
+    sub r2, r3
+    shl r2, 56
+    sar r2, 56                     // r2 = green
+    mov r3, r0
+    sub r3, r4
+    shl r3, 56
+    sar r3, 56                     // r3 = blue
+    mov r4, r0
+    add r1, 2                      // all from -2 to 1: DIFF
+    cmp r1, 3
+    ja eq_not_diff
+    add r2, 2
+    cmp r2, 3
+    ja eq_not_diff_g
+    add r3, 2
+    cmp r3, 3
+    ja eq_not_diff_b
+    shl r1, 4
+    shl r2, 2
+    or r1, r2
+    or r1, r3
+    or r1, 0x40
+    pokeb r7, r1
+    inc r7
+    pop r3
+    jmp eq_next
+eq_not_diff_b:
+    sub r3, 2
+eq_not_diff_g:
+    sub r2, 2
+eq_not_diff:
+    sub r1, 2
+    sub r1, r2                     // red and blue relative to green, -8..7: LUMA
+    add r1, 8
+    sub r3, r2
+    add r3, 8
+    add r2, 32
+    cmp r1, 15
+    ja eq_not_luma
+    cmp r3, 15
+    ja eq_not_luma
+    cmp r2, 63
+    ja eq_not_luma
+    or r2, 0x80
+    pokeb r7, r2
+    shl r1, 4
+    or r1, r3
+    pokeb r7 + 1, r1
+    add r7, 2
+    pop r3
+    jmp eq_next
+eq_not_luma:
+    pop r3
+    jmp eq_rgb
+
+// a_encode_png(r0 = w, r1 = h): 24-bit PNG without compression, h * (3 * w + 1) <= 65,535
+a_encode_png:
     push r2
-    load r3, [M_IMG_W]
-    cmp r3, r0
-    jne acdm_no
-    load r3, [M_IMG_H]
-    cmp r3, r1
-    jne acdm_no
-    call compute_media_checksum
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+    mov r4, r0                     // r4 = width
+    mov r5, r1                     // r5 = height
+    set r0, 0                      // table for the CRC-32 every chunk ends with
+epn_table:
+    mov r1, r0
+    set r2, 8
+epn_bit:
+    mov r3, r1
+    and r3, 1
+    neg r3
+    and r3, 0xEDB88320
+    shr r1, 1
+    xor r1, r3
+    dec r2
+    jne epn_bit
+    stored [r0*4 + A_CRC], r1
+    inc r0
+    cmp r0, 256
+    jne epn_table
+
+    lea r6, r4 + r4*2 + 1
+    mul r6, r5                     // r6 = bytes of all rows, one filter byte each
+    lea r0, r6 + 256
+    call win_alloc
+    store [A_ENC_BUF], r0
+    mov r7, r0                     // r7 = destination
+    pokeq r7, 0x0A1A0A0D474E5089   // signature
+    pokeq r7 + 8, 0x524448490D000000 // 13 bytes, "IHDR"
+    mov r0, r4
+    bswapd r0
+    poked r7 + 16, r0
+    mov r0, r5
+    bswapd r0
+    poked r7 + 20, r0
+    pokew r7 + 24, 0x0208          // 8 bits per channel, RGB
+    lea r0, r7 + 12
+    lea r7, r7 + 29
+    call epn_crc
+
+    lea r0, r6 + 11
+    bswapd r0
+    poked r7, r0
+    poked r7 + 4, 0x54414449       // "IDAT": a zlib stream with one stored block
+    pokew r7 + 8, 0x0178
+    pokeb r7 + 10, 1
+    pokew r7 + 11, r6
+    mov r0, r6
+    xor r0, 0xFFFF
+    pokew r7 + 13, r0
+    push r7
+    add r7, 15
+    push r7
+    load r1, [A_REF_BUF]
+epn_row:
+    pokeb r7, 0                    // no filter
+    inc r7
+    mov r2, r4
+epn_px:
+    peekd r0, r1
+    bswapd r0
+    shr r0, 8
+    pokew r7, r0
+    shr r0, 16
+    pokeb r7 + 2, r0
+    add r1, 4
+    add r7, 3
+    dec r2
+    jne epn_px
+    dec r5
+    jne epn_row
+    pop r0                         // Adler-32 of the rows
+    set r1, 1
+    set r2, 0
+epn_adler:
+    peekb r3, r0
+    add r1, r3
+    umod r1, 65521
+    add r2, r1
+    umod r2, 65521
+    inc r0
+    cmp r0, r7
+    jne epn_adler
+    shl r2, 16
+    or r1, r2
+    bswapd r1
+    poked r7, r1
+    add r7, 4
+    pop r0
+    add r0, 4
+    call epn_crc
+    pokeq r7, 0x444E454900000000   // "IEND"
+    lea r0, r7 + 4
+    add r7, 8
+    call epn_crc
+    load r0, [A_ENC_BUF]
+    sub r7, r0
+    store [A_ENC_LEN], r7
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
     pop r2
-    pop r1
-    cmp r0, r2
-    jne acdm_no2
+    ret
+
+epn_crc:                           // from r0 up to r7, written there; r7 moves on    clobbers r0..r3
+    set r1, 0xFFFFFFFF
+epn_crc_byte:
+    peekb r2, r0
+    xor r2, r1
+    and r2, 255
+    loadd r2, [r2*4 + A_CRC]
+    shr r1, 8
+    xor r1, r2
+    inc r0
+    cmp r0, r7
+    jne epn_crc_byte
+    xor r1, 0xFFFFFFFF
+    bswapd r1
+    poked r7, r1
+    add r7, 4
+    ret
+
+// ============================================================================
+// [3] BIT-EXACT DECODERS, ODD DIMENSIONS, WIC & GPU NV12 VIDEO
+// ============================================================================
+
+// a_decode(r0 = file in memory, r1 = its length, r2 = format as for a_encode) -> r0 = 1 if decoded
+a_decode:
+    cmp r2, 2
+    jb decode_bmp_native
+    je decode_ppm_native
+    jmp decode_qoi_native
+
+// a_same_pixels(r0 = what the decoder returned, r3 = w, r4 = h) -> r0 = 1 if the picture is exactly
+// the one in A_REF_BUF                                                              clobbers r1
+a_same_pixels:
+    push r2
+    push r5
+    push r6
+    cmp r0, 1
+    jne asx_no
+    load r0, [M_IMG_W]
+    cmp r0, r3
+    jne asx_no
+    load r0, [M_IMG_H]
+    cmp r0, r4
+    jne asx_no
+    mul r0, r3                     // r0 = pixels left
+    load r1, [M_PIXELS]
+    load r2, [A_REF_BUF]
+asx_px:
+    peekd r5, r1
+    peekd r6, r2
+    add r1, 4
+    add r2, 4
+    cmp r5, r6
+    jne asx_no
+    dec r0
+    jne asx_px
     set r0, 1
-    ret
-acdm_no:
-    pop r2
-    pop r1
-acdm_no2:
+    jmp asx_done
+asx_no:
     set r0, 0
+asx_done:
+    pop r6
+    pop r5
+    pop r2
     ret
+
+// a_roundtrip(r2 = format, r3 = w, r4 = h) -> r0 = 1 if a file made from A_REF_BUF decodes to the same
+a_roundtrip:
+    call a_encode
+    load r0, [A_ENC_BUF]
+    load r1, [A_ENC_LEN]
+    call a_decode
+    push r0
+    load r0, [A_ENC_BUF]
+    call win_free
+    pop r0
+    jmp a_same_pixels
+
+// a_load(r0 = file name) -> r0 = 1 if media_load_file opened that file of the scratch folder
+a_load:
+    set r1, PATH_ANSI
+    call a_join_path
+    jmp media_load_file
+
+// Every kind of QOI chunk, written by hand, starting with black pixels that no chunk has announced
+bytes HAND_QOI  = 0x71,0x6F,0x69,0x66, 0,0,0,5, 0,0,0,2, 4,0
+bytes HAND_QOI1 = 0xC2                // three times the colour before the first pixel: opaque black
+bytes HAND_QOI2 = 0xFE,200,100,50     // RGB
+bytes HAND_QOI3 = 0x72                // DIFF: red + 1, green - 2, blue + 0
+bytes HAND_QOI4 = 0x35                // INDEX 53: black again
+bytes HAND_QOI5 = 0xFF,10,20,30,128   // RGBA
+bytes HAND_QOI6 = 0xAA,0x5F           // LUMA: green + 10, red + 7, blue + 17
+bytes HAND_QOI7 = 0xFE,255,0,1        // RGB keeps the alpha
+bytes HAND_QOI8 = 0x74                // DIFF: red + 1, green - 1, blue - 2, all beyond 0 or 255
+bytes HAND_QOI9 = 0,0,0,0,0,0,0,1
+bytes HAND_PX   = 0,0,0,255, 0,0,0,255, 0,0,0,255, 50,100,200,255, 50,98,201,255
+bytes HAND_PX2  = 0,0,0,255, 30,20,10,128, 47,30,17,128, 1,0,255,128, 255,255,0,128
 
 test_decoders:
     prints S_SEC_DEC
+    store [A_QOI_ALL], 0           // the big QOI file stays the one earlier versions were timed with
 
-    // Generate 1280x720 reference pixels
-    set r0, 1280
-    set r1, 720
+    // 3a. The native formats, from memory. The files are kept there for the benchmarks
+    set r3, 1280
+    set r4, 720
+    mov r0, r3
+    mov r1, r4
     call a_gen_ref_pixels
-    store [A_REF_CHK], r0
-
-    // Encode & save 4 native formats (keep encoded buffers in RAM for zero-I/O decode benchmarks!)
-    set r0, 1280
-    set r1, 720
-    call a_encode_bmp24
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    store [A_BMP24_BUF], r0
-    store [A_BMP24_LEN], r1
-    set r0, A_F_BMP24
-    set r1, A_PATH_BUF
-    call a_join_path
-    set r0, A_PATH_BUF
-    load r1, [A_BMP24_BUF]
-    load r2, [A_BMP24_LEN]
-    call a_write_file
-
-    set r0, 1280
-    set r1, 720
-    call a_encode_bmp32
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    store [A_BMP32_BUF], r0
-    store [A_BMP32_LEN], r1
-    set r0, A_F_BMP32
-    set r1, A_PATH_BUF
-    call a_join_path
-    set r0, A_PATH_BUF
-    load r1, [A_BMP32_BUF]
-    load r2, [A_BMP32_LEN]
-    call a_write_file
-
-    set r0, 1280
-    set r1, 720
-    call a_encode_ppm
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    store [A_PPM_BUF], r0
-    store [A_PPM_LEN], r1
-    set r0, A_F_PPM
-    set r1, A_PATH_BUF
-    call a_join_path
-    set r0, A_PATH_BUF
-    load r1, [A_PPM_BUF]
-    load r2, [A_PPM_LEN]
-    call a_write_file
-
-    set r0, 1280
-    set r1, 720
-    call a_encode_qoi
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    store [A_QOI_BUF], r0
-    store [A_QOI_LEN], r1
-    set r0, A_F_QOI
-    set r1, A_PATH_BUF
-    call a_join_path
-    set r0, A_PATH_BUF
-    load r1, [A_QOI_BUF]
-    load r2, [A_QOI_LEN]
-    call a_write_file
-
-    // Free reference buffer now (all encoded buffers saved!)
-    load r0, [A_REF_BUF]
-    call win_free
-    set r0, 0
-    store [A_REF_BUF], r0
-
-    // Test direct native decode checksums
-    load r0, [A_BMP24_BUF]
-    load r1, [A_BMP24_LEN]
-    call decode_bmp_native
-    cmp r0, 1
-    jne td_b24_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_b24_f:
+    set r2, 0                      // r2 = format
+    set r5, A_REF_FILES            // r5 = file name
+    set r6, T_DEC_LIST             // r6 = label
+    set r7, A_BMP24_BUF            // r7 = where buffer and length are kept
+td_format:
+    call a_encode
+    load r1, [A_ENC_BUF]
+    store [r7], r1
+    push r2
+    load r2, [A_ENC_LEN]
+    store [r7 + 8], r2
+    mov r0, r5
+    call a_save
+    pop r2
+    load r0, [r7]
+    load r1, [r7 + 8]
+    call a_decode
+    call a_same_pixels
     mov r1, r0
-    set r0, T_DEC_BMP24
+    mov r0, r6
     call a_report
+    mov r0, r5
+    call a_after
+    mov r5, r0
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    add r7, 16
+    inc r2
+    cmp r2, 4
+    jne td_format
 
-    load r0, [A_BMP32_BUF]
-    load r1, [A_BMP32_LEN]
-    call decode_bmp_native
-    cmp r0, 1
-    jne td_b32_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_b32_f:
+    // 3b. The same files from the disk: the loader recognizes them by their first bytes
+    set r5, A_REF_FILES
+td_from_disk:
+    mov r0, r5
+    call a_load
+    call a_same_pixels
     mov r1, r0
-    set r0, T_DEC_BMP32
+    mov r0, r6
     call a_report
+    mov r0, r5
+    call a_after
+    mov r5, r0
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    dec r2
+    jne td_from_disk
 
-    load r0, [A_PPM_BUF]
-    load r1, [A_PPM_LEN]
-    call decode_ppm_native
-    cmp r0, 1
-    jne td_ppm_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_ppm_f:
-    mov r1, r0
-    set r0, T_DEC_PPM
-    call a_report
-
-    load r0, [A_QOI_BUF]
-    load r1, [A_QOI_LEN]
-    call decode_qoi_native
-    cmp r0, 1
-    jne td_qoi_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_qoi_f:
-    mov r1, r0
-    set r0, T_DEC_QOI
-    call a_report
-
-    // Test unified media_load_file magic-byte dispatch
-    set r0, A_F_BMP24
-    set r1, PATH_ANSI
-    call a_join_path
-    call media_load_file
-    cmp r0, 1
-    jne td_mb_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_mb_f:
-    mov r1, r0
-    set r0, T_DEC_MLF_BMP24
-    call a_report
-
-    set r0, A_F_PPM
-    set r1, PATH_ANSI
-    call a_join_path
-    call media_load_file
-    cmp r0, 1
-    jne td_mp_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_mp_f:
-    mov r1, r0
-    set r0, T_DEC_MLF_PPM
-    call a_report
-
-    set r0, A_F_QOI
-    set r1, PATH_ANSI
-    call a_join_path
-    call media_load_file
-    cmp r0, 1
-    jne td_mq_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_mq_f:
-    mov r1, r0
-    set r0, T_DEC_MLF_QOI
-    call a_report
-
-    // --- Odd-Dimension Torture (137x93; BMP-24 row = 411B padded to 412B!) ---
-    set r0, 137
-    set r1, 93
-    call a_gen_ref_pixels
-    store [A_ODD_CHK], r0
-
-    set r0, 137
-    set r1, 93
-    call a_encode_bmp24
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    call decode_bmp_native
-    cmp r0, 1
-    jne td_ob24_f
-    set r0, 137
-    set r1, 93
-    load r2, [A_ODD_CHK]
-    call a_chk_dec_match
-td_ob24_f:
-    push r0
-    load r0, [A_ENC_BUF]
-    call win_free
-    pop r1
-    set r0, T_ODD_BMP24
-    call a_report
-
-    set r0, 137
-    set r1, 93
-    call a_encode_bmp32
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    call decode_bmp_native
-    cmp r0, 1
-    jne td_ob32_f
-    set r0, 137
-    set r1, 93
-    load r2, [A_ODD_CHK]
-    call a_chk_dec_match
-td_ob32_f:
-    push r0
-    load r0, [A_ENC_BUF]
-    call win_free
-    pop r1
-    set r0, T_ODD_BMP32
-    call a_report
-
-    set r0, 137
-    set r1, 93
-    call a_encode_ppm
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    call decode_ppm_native
-    cmp r0, 1
-    jne td_op_f
-    set r0, 137
-    set r1, 93
-    load r2, [A_ODD_CHK]
-    call a_chk_dec_match
-td_op_f:
-    push r0
-    load r0, [A_ENC_BUF]
-    call win_free
-    pop r1
-    set r0, T_ODD_PPM
-    call a_report
-
-    set r0, 137
-    set r1, 93
-    call a_encode_qoi
-    load r0, [A_ENC_BUF]
-    load r1, [A_ENC_LEN]
-    call decode_qoi_native
-    cmp r0, 1
-    jne td_oq_f
-    set r0, 137
-    set r1, 93
-    load r2, [A_ODD_CHK]
-    call a_chk_dec_match
-td_oq_f:
-    push r0
-    load r0, [A_ENC_BUF]
-    call win_free
-    pop r1
-    set r0, T_ODD_QOI
-    call a_report
-
-    load r0, [A_REF_BUF]
-    call win_free
-    set r0, 0
-    store [A_REF_BUF], r0
-
-    // --- WIC PNG & JPG Verification (if converted into scratch dir) ---
+    // 3c. PNG and JPEG by another program, if they are there
     set r0, A_F_PNG
     set r1, PATH_ANSI
     call a_join_path
     set r0, PATH_ANSI
     call a_file_exists
     store [A_HAS_PNG], r0
-    cmp r0, 1
-    jne td_skip_png
+    mov r1, r0
+    set r0, T_WIC_PNG
+    cmp r1, 1
+    je td_png
+    call a_skip
+    jmp td_jpg
+td_png:
     call media_load_file
-    cmp r0, 1
-    jne td_png_f
-    set r0, 1280
-    set r1, 720
-    load r2, [A_REF_CHK]
-    call a_chk_dec_match
-td_png_f:
+    call a_same_pixels
     mov r1, r0
     set r0, T_WIC_PNG
     call a_report
-td_skip_png:
-
+td_jpg:
     set r0, A_F_JPG
     set r1, PATH_ANSI
     call a_join_path
     set r0, PATH_ANSI
     call a_file_exists
     store [A_HAS_JPG], r0
-    cmp r0, 1
-    jne td_skip_jpg
+    mov r1, r0
+    set r0, T_WIC_JPG
+    cmp r1, 1
+    je td_jpg_load
+    call a_skip
+    jmp td_hand
+td_jpg_load:
     call media_load_file
-    set r1, 0
     cmp r0, 1
-    jne td_jpg_r
-    load r2, [M_IMG_W]
-    cmp r2, 1280
-    jne td_jpg_r
-    load r2, [M_IMG_H]
-    cmp r2, 720
-    jne td_jpg_r
-    call compute_media_checksum
-    cmp r0, 0
-    je td_jpg_r
-    set r1, 1
-td_jpg_r:
+    set r1, 0
+    jne td_jpg_report
+    load r0, [M_IMG_W]
+    cmp r0, r3
+    jne td_jpg_report
+    load r0, [M_IMG_H]
+    cmp r0, r4
+    jne td_jpg_report
+    call a_near_pixels
+    mov r1, r0
+td_jpg_report:
     set r0, T_WIC_JPG
     call a_report
-td_skip_jpg:
 
-    // --- GPU NV12 Video Verification ---
-    set r0, 0
-    store [A_VID_OK], r0
-    set r0, A_VID_NIKE
-    call a_file_exists
+    // 3d. QOI with every kind of chunk
+td_hand:
+    ptr r0, [HAND_QOI]
+    set r1, HAND_PX - HAND_QOI
+    call decode_qoi_native
+    set r1, 0
     cmp r0, 1
-    jne td_chk_4k
+    jne td_hand_report
+    load r0, [M_PIXELS]
+    set r1, 40
+    call a_fnv_raw
+    mov r5, r0
+    ptr r0, [HAND_PX]
+    call a_fnv_raw
+    set r1, 0
+    cmp r0, r5
+    jne td_hand_report
+    load r0, [M_IMG_W]
+    load r2, [M_IMG_H]
+    shl r2, 8
+    or r0, r2
+    cmp r0, 0x0205
+    jne td_hand_report
+    set r1, 1
+td_hand_report:
+    set r0, T_DEC_QOI_HAND
+    call a_report
+
+    // 3e. Dimensions that fit no vector and no padding
+    store [A_QOI_ALL], 1
+    set r3, 137
+    set r4, 93
+    mov r0, r3
+    mov r1, r4
+    call a_gen_ref_pixels
+    set r2, 0
+    set r6, T_ODD_LIST
+td_odd:
+    call a_roundtrip
+    mov r1, r0
+    mov r0, r6
+    call a_report
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    inc r2
+    cmp r2, 4
+    jne td_odd
+    set r2, 4                      // the same picture as a PNG
+    call a_encode
+    set r0, A_F_GENPNG
+    load r1, [A_ENC_BUF]
+    load r2, [A_ENC_LEN]
+    call a_save
+    load r0, [A_ENC_BUF]
+    call win_free
+    set r0, A_F_GENPNG
+    call a_load
+    call a_same_pixels
+    mov r1, r0
+    set r0, T_WIC_GEN
+    call a_report
+    set r5, 1                      // r5 = all right so far
+    set r3, 1                      // r3 = width
+td_width:
+    set r4, 3
+    mov r0, r3
+    mov r1, r4
+    call a_gen_walk
+    set r2, 0
+td_width_format:
+    call a_roundtrip
+    and r5, r0
+    inc r2
+    cmp r2, 4
+    jne td_width_format
+    inc r3
+    cmp r3, 131
+    jne td_width
+    set r0, T_WIDTHS
+    mov r1, r5
+    call a_report
+
+    // 3f. Videos: 30 frames, then on to the end and back to the first frame
     set r0, A_VID_NIKE
     set r1, PATH_ANSI
     call str_copy
-    call media_load_file
-    set r5, 0
+    call a_file_exists
     cmp r0, 1
-    jne td_nike_r
-    load r2, [M_VID_IS_NV12]
-    cmp r2, 1
-    jne td_nike_r
-    set r4, 0
-td_nike_lp:
-    cmp r4, 29
-    jge td_nike_ok
+    je td_nike
+    set r0, T_VID_NIKE
+    call a_skip
+    set r0, T_VID_REWIND
+    call a_skip
+    jmp td_space
+td_nike:
+    call media_load_file
+    call td_video_sum
+    mov r6, r0                     // r6 = checksum of the first frame, 0 = no video
+    set r4, 29                     // r4 = frames to go
+    cmp r6, 0
+    je td_nike_report
+td_nike_frame:
     call video_step_frame
     cmp r0, 1
-    jne td_nike_r
-    inc r4
-    jmp td_nike_lp
-td_nike_ok:
-    call compute_media_checksum
+    jne td_nike_report
+    dec r4
+    jne td_nike_frame
+td_nike_report:
+    call td_video_sum
+    set r1, 0
     cmp r0, 0
-    je td_nike_r
-    set r5, 1
-td_nike_r:
-    call video_close
+    je td_nike_30
+    cmp r4, 0
+    jne td_nike_30
+    set r1, 1
+td_nike_30:
     set r0, T_VID_NIKE
+    call a_report
+    set r4, 100000                 // more frames than there can be
+    set r5, 0
+td_nike_end:
+    dec r4
+    je td_nike_rewound
+    call video_step_frame
+    cmp r0, 1
+    je td_nike_end
+    call video_seek_start
+    call video_step_frame
+    call td_video_sum
+    cmp r0, 0
+    je td_nike_rewound
+    cmp r0, r6
+    jne td_nike_rewound
+    set r5, 1
+td_nike_rewound:
+    set r0, T_VID_REWIND
     mov r1, r5
     call a_report
 
-td_chk_4k:
-    set r0, A_VID_SPACE
-    call a_file_exists
-    cmp r0, 1
-    jne td_done
+td_space:
     set r0, A_VID_SPACE
     set r1, PATH_ANSI
     call str_copy
-    call media_load_file
-    set r5, 0
+    call a_file_exists
+    store [A_VID_OK], r0
     cmp r0, 1
-    jne td_4k_r
-    load r2, [M_VID_IS_NV12]
-    cmp r2, 1
-    jne td_4k_r
-    load r2, [M_IMG_W]
-    cmp r2, 4096
-    jne td_4k_r
-    load r2, [M_IMG_H]
-    cmp r2, 1716
-    jne td_4k_r
-    call compute_media_checksum
-    cmp r0, 0
-    je td_4k_r
-    set r5, 1
-    store [A_VID_OK], r5
-td_4k_r:
+    je td_4k
     set r0, T_VID_4K
-    mov r1, r5
-    call a_report
-td_done:
+    jmp a_skip
+td_4k:
+    call media_load_file
+    call td_video_sum
+    set r1, 0
+    cmp r0, 0
+    je td_4k_report
+    load r0, [M_IMG_W]
+    cmp r0, 4096
+    jne td_4k_report
+    load r0, [M_IMG_H]
+    cmp r0, 1716
+    jne td_4k_report
+    set r1, 1
+td_4k_report:
+    store [A_VID_OK], r1
+    set r0, T_VID_4K
+    jmp a_report
+
+td_video_sum:                      // -> r0 = checksum of the frame shown, 0 if no NV12 video is open
+    load r0, [M_VID_IS_NV12]
+    cmp r0, 0
+    jne compute_media_checksum
+    ret
+
+// a_near_pixels() -> r0 = 1 if the decoded 1280 x 720 picture looks like A_REF_BUF: on average less
+// than 12 levels off per channel. JPEG is not exact, but a wrong channel order or a shifted row is
+// far beyond that                                                           clobbers r1, r2, v0..v3
+a_near_pixels:
+    load r0, [M_PIXELS]
+    load r1, [A_REF_BUF]
+    set r2, 230400                 // 4 pixels each
+    vpxor v2, v2
+anp_px4:
+    vload v0, r0
+    vload v1, r1
+    vpsadbw v0, v1
+    vpaddq v2, v0
+    add r0, 16
+    add r1, 16
+    dec r2
+    jne anp_px4
+    vmovq r0, v2
+    vpsrldq v2, 8
+    vmovq r1, v2
+    add r0, r1
+    set r1, 0
+    set r2, 1
+    cmp r0, 33177600               // 921,600 pixels x 3 channels x 12
+    cmovb r1, r2
+    mov r0, r1
     ret
 
 // ============================================================================
-// [4] CORRUPT-INPUT RESILIENCE & EXTREME CLIPPING TORTURE
+// [4] MALFORMED INPUT
 // ============================================================================
+
+// a_refused(r0 = label, r1 = length, r2 = format): passes if A_CORRUPT_BUF is refused and the memory
+// for pixels has stayed as it was                                                  clobbers r0, r1
+a_refused:
+    push r3
+    push r4
+    push r0
+    load r3, [M_PIXELS]
+    load r4, [M_PIX_CAP]
+    ptr r0, [A_CORRUPT_BUF]
+    call a_decode
+    load r1, [M_PIXELS]
+    xor r1, r3
+    or r0, r1
+    load r1, [M_PIX_CAP]
+    xor r1, r4
+    or r0, r1                      // 0 = just as it should be
+    set r1, 0
+    set r3, 1
+    cmp r0, 0
+    cmove r1, r3
+    pop r0
+    pop r4
+    pop r3
+    jmp a_report
+
+// a_corrupt_text(r0 = text): puts it at the start of A_CORRUPT_BUF                    clobbers r0, r1
+a_corrupt_text:
+    set r1, A_CORRUPT_BUF
+    jmp str_copy
+
+// a_fuzz(r2 = format) -> r0 = 1 if A_FUZZ_COPIES damaged versions of a small file did no harm; how many
+// of them could still be read is in A_FUZZ_OK.
+//   Each copy ends 64 bytes (what the loader guarantees) in front of an inaccessible page. Whatever
+//   decodes is decoded twice more into a buffer that ends the same way, with and without SSSE3
+a_fuzz:
+    push r3
+    push r4
+    push r5
+    push r6
+    push r7
+    set r3, 37
+    set r4, 23
+    call a_encode
+    store [A_FUZZ_OK], 0
+    store [A_TMP5], 1              // result
+    set r3, A_FUZZ_COPIES          // r3 = copies left
+afz_copy:
+    load r4, [A_ENC_LEN]           // r4 = length: every fourth copy is cut off somewhere
+    call a_rand
+    and r0, 3
+    jne afz_whole
+    mov r0, r4
+    call a_below
+    mov r4, r0
+afz_whole:
+    load r5, [A_GUARD]
+    sub r5, r4
+    sub r5, 64                     // r5 = the copy
+    load r1, [A_ENC_BUF]
+    vcopy4 r5, r1, r4
+    cmp r4, 0
+    je afz_decode
+    set r0, 8
+    call a_below
+    lea r6, r0 + 1                 // r6 = bytes to change
+afz_change:
+    mov r1, r4                     // half of them in the header
+    set r0, 32
+    cmp r4, r0
+    cmova r1, r0
+    call a_rand
+    and r0, 1
+    cmovne r1, r4
+    mov r0, r1
+    call a_below
+    lea r7, r5 + r0                // r7 = the byte
+    call a_rand
+    mov r1, r0
+    and r1, 255                    // it becomes anything,
+    shr r0, 8
+    and r0, 3
+    cmp r0, 1
+    jb afz_put
+    je afz_ones
+    cmp r0, 2
+    je afz_zero
+    and r1, 7                      // or one of its bits is flipped,
+    set r0, 1
+    shl r0, r1
+    peekb r1, r7
+    xor r1, r0
+    jmp afz_put
+afz_ones:
+    set r1, 255                    // or it is as large
+    jmp afz_put
+afz_zero:
+    set r1, 0                      // or as small as possible
+afz_put:
+    pokeb r7, r1
+    dec r6
+    jne afz_change
+
+afz_decode:
+    mov r0, r5
+    mov r1, r4
+    call a_decode
+    cmp r0, 0
+    je afz_next
+    load r0, [A_FUZZ_OK]
+    inc r0
+    store [A_FUZZ_OK], r0
+    call compute_media_checksum
+    mov r6, r0                     // r6 = checksum
+    load r7, [M_IMG_W]
+    load r0, [M_IMG_H]
+    mul r7, r0
+    shl r7, 2                      // r7 = size of the picture
+    cmp r7, 0x1FF000
+    ja afz_next
+    load r0, [M_PIXELS]
+    push r0
+    load r0, [M_PIX_CAP]
+    push r0
+    store [M_PIX_CAP], r7
+    load r0, [A_GUARD2]
+    sub r0, r7
+    sub r0, 64
+    store [M_PIXELS], r0
+    call afz_again
+    load r7, [S_HAS_SSSE3]
+    store [S_HAS_SSSE3], 0
+    call afz_again
+    store [S_HAS_SSSE3], r7
+    pop r0
+    store [M_PIX_CAP], r0
+    pop r0
+    store [M_PIXELS], r0
+afz_next:
+    dec r3
+    jne afz_copy
+    load r0, [A_ENC_BUF]
+    call win_free
+    load r0, [A_TMP5]
+    pop r7
+    pop r6
+    pop r5
+    pop r4
+    pop r3
+    ret
+
+afz_again:
+    mov r0, r5
+    mov r1, r4
+    call a_decode
+    call compute_media_checksum
+    cmp r0, r6
+    je afz_same
+    store [A_TMP5], 0
+afz_same:
+    ret
+
+// a_usage() -> r0 = open handles, r1 = private memory of this process in bytes          clobbers r2, r3
+a_usage:
+    set r0, -1                     // this process
+    ptr r1, [A_TMP0]
+    load r3, [A_FP_HANDLES]
+    callwin r3
+    stored [A_MEMINFO], 72
+    set r0, -1
+    ptr r1, [A_MEMINFO]
+    set r2, 72
+    load r3, [A_FP_MEMINFO]
+    callwin r3
+    loadd r0, [A_TMP0]
+    load r1, [A_MEMINFO + 56]      // PagefileUsage
+    ret
+
+// a_device_refs() -> r0 = references to the Direct3D device: every texture, buffer and decoder that
+// still exists holds one (0 = there is no device)                                clobbers r1, r2
+a_device_refs:
+    load r0, [C_D3D_DEV]
+    cmp r0, 0
+    je adr_none
+    set r1, 0x08                   // AddRef and Release both tell the count
+    call com_invoke
+    load r0, [C_D3D_DEV]
+    set r1, 0x10
+    jmp com_invoke
+adr_none:
+    ret
+
+// a_leak_report(r0 = label, r4, r5 = handles and memory before): fails if this process now holds
+// 10 handles or 32 MB more                                                    clobbers r0, r1, r2, r3
+a_leak_report:
+    push r0
+    call a_usage
+    sub r0, r4
+    sub r1, r5
+    set r2, 0
+    set r3, 1
+    cmp r0, 10
+    jge alr_report
+    cmp r1, 32000000
+    cmovl r2, r3
+alr_report:
+    mov r1, r2
+    pop r0
+    jmp a_report
+
 test_resilience:
     prints S_SEC_RES
-    // Temporarily save video state by closing video first (we reopen in bench)
-    call video_close
+    call media_release
 
-    // Zero corrupt buf
+    // 4a. Small files with one defect each. Without it they are fine
     set r0, A_CORRUPT_BUF
     set r1, 0
-    set r2, 256
+    set r2, 512
     fillb r0, r1, r2
-
-    // 4a. Truncated 10-byte BMP
-    set r0, 0x4D42
-    storew [A_CORRUPT_BUF], r0
-    ptr r0, [A_CORRUPT_BUF]
-    set r1, 10
-    call decode_bmp_native
-    set r1, 0
-    cmp r0, 0
-    jne tr_c1
-    set r1, 1
-tr_c1:
+    storew [A_CORRUPT_BUF], 0x4D42 // a 4 x 4 pixel BMP
     set r0, T_COR_BMP_TRUNC
-    call a_report
+    set r1, 10
+    set r2, 0
+    call a_refused
+    stored [A_CORRUPT_BUF + 10], 54
+    stored [A_CORRUPT_BUF + 14], 40
+    stored [A_CORRUPT_BUF + 18], 4
+    stored [A_CORRUPT_BUF + 22], 4
+    storew [A_CORRUPT_BUF + 28], 24
+    ptr r0, [A_CORRUPT_BUF]
+    set r1, 102
+    call a_decode
+    mov r5, r0                     // r5 = the ones without a defect are accepted
+    set r0, T_COR_BMP_SHORT
+    set r1, 101
+    call a_refused
+    stored [A_CORRUPT_BUF + 30], 99
+    set r0, T_COR_BMP_COMP
+    set r1, 128
+    call a_refused
+    stored [A_CORRUPT_BUF + 30], 0
+    stored [A_CORRUPT_BUF + 18], 0
+    set r0, T_COR_BMP_ZERO
+    set r1, 128
+    call a_refused
+    stored [A_CORRUPT_BUF + 18], 30000
+    stored [A_CORRUPT_BUF + 22], 30000
+    set r0, T_COR_BMP_HUGE
+    set r1, 128
+    call a_refused
 
-    // 4b. BMP compression = 99
     set r0, A_CORRUPT_BUF
     set r1, 0
     set r2, 128
     fillb r0, r1, r2
-    set r0, 0x4D42
-    storew [A_CORRUPT_BUF], r0
-    set r0, 54
-    stored [A_CORRUPT_BUF + 10], r0
-    set r0, 40
-    stored [A_CORRUPT_BUF + 14], r0
-    set r0, 16
-    stored [A_CORRUPT_BUF + 18], r0
-    stored [A_CORRUPT_BUF + 22], r0
-    set r0, 24
-    storew [A_CORRUPT_BUF + 28], r0
-    set r0, 99
-    stored [A_CORRUPT_BUF + 30], r0
+    set r2, 2
+    set r0, S_PPM_GOOD
+    call a_corrupt_text
     ptr r0, [A_CORRUPT_BUF]
-    set r1, 128
-    call decode_bmp_native
-    set r1, 0
-    cmp r0, 0
-    jne tr_c2
-    set r1, 1
-tr_c2:
-    set r0, T_COR_BMP_COMP
-    call a_report
-
-    // 4c. BMP zero width
-    set r0, 0
-    stored [A_CORRUPT_BUF + 18], r0
-    stored [A_CORRUPT_BUF + 30], r0
-    ptr r0, [A_CORRUPT_BUF]
-    set r1, 128
-    call decode_bmp_native
-    set r1, 0
-    cmp r0, 0
-    jne tr_c3
-    set r1, 1
-tr_c3:
-    set r0, T_COR_BMP_ZERO
-    call a_report
-
-    // 4d. Truncated PPM
-    set r0, 0x3650
-    storew [A_CORRUPT_BUF], r0
-    ptr r0, [A_CORRUPT_BUF]
-    set r1, 8
-    call decode_ppm_native
-    set r1, 0
-    cmp r0, 0
-    jne tr_c4
-    set r1, 1
-tr_c4:
+    set r1, S_PPM_GOOD_len + 48
+    call a_decode
+    and r5, r0
     set r0, T_COR_PPM_TRUNC
-    call a_report
-
-    // 4e. PPM maxval = 65535
-    set r1, A_CORRUPT_BUF
-    set r0, 'P'
-    storeb [r1], r0
-    inc r1
-    set r0, '6'
-    storeb [r1], r0
-    inc r1
-    set r0, 10
-    storeb [r1], r0
-    inc r1
-    set r0, '4'
-    storeb [r1], r0
-    inc r1
-    set r0, ' '
-    storeb [r1], r0
-    inc r1
-    set r0, '4'
-    storeb [r1], r0
-    inc r1
-    set r0, 10
-    storeb [r1], r0
-    inc r1
-    set r0, '6'
-    storeb [r1], r0
-    inc r1
-    set r0, '5'
-    storeb [r1], r0
-    inc r1
-    set r0, '5'
-    storeb [r1], r0
-    inc r1
-    set r0, '3'
-    storeb [r1], r0
-    inc r1
-    set r0, '5'
-    storeb [r1], r0
-    inc r1
-    set r0, 10
-    storeb [r1], r0
-    ptr r0, [A_CORRUPT_BUF]
-    set r1, 128
-    call decode_ppm_native
-    set r1, 0
-    cmp r0, 0
-    jne tr_c5
-    set r1, 1
-tr_c5:
+    set r1, S_PPM_GOOD_len + 47
+    call a_refused
+    set r0, S_PPM_DEEP
+    call a_corrupt_text
     set r0, T_COR_PPM_MAXV
-    call a_report
+    set r1, 128
+    call a_refused
+    set r0, S_PPM_WRAP
+    call a_corrupt_text
+    set r0, T_COR_PPM_WRAP
+    set r1, 128
+    call a_refused
+    set r0, S_PPM_HUGE
+    call a_corrupt_text
+    set r0, T_COR_PPM_HUGE
+    set r1, 128
+    call a_refused
 
-    // 4f. Truncated 10-byte QOI
-    set r0, 0x66696F71
-    stored [A_CORRUPT_BUF], r0
-    ptr r0, [A_CORRUPT_BUF]
-    set r1, 10
-    call decode_qoi_native
-    set r1, 0
-    cmp r0, 0
-    jne tr_c6
-    set r1, 1
-tr_c6:
+    set r2, 3
+    store [A_CORRUPT_BUF], 0x66696F71 // "qoif", still without a size
     set r0, T_COR_QOI_TRUNC
+    set r1, 10
+    call a_refused
+    store [A_CORRUPT_BUF], 0x0400000066696F71 // 4 x 4 pixels, one run
+    stored [A_CORRUPT_BUF + 8], 0x04000000
+    storew [A_CORRUPT_BUF + 12], 3
+    storeb [A_CORRUPT_BUF + 14], 0xCF
+    ptr r0, [A_CORRUPT_BUF]
+    set r1, 23
+    call a_decode
+    and r5, r0
+    stored [A_CORRUPT_BUF + 4], 0x204E0000 // 20,000 x 20,000
+    stored [A_CORRUPT_BUF + 8], 0x204E0000
+    set r0, T_COR_QOI_HUGE
+    set r1, 128
+    call a_refused
+    set r0, T_COR_CONTROL
+    mov r1, r5
     call a_report
 
-    // 4g. Garbage rejected by all native decoders
-    set r0, 0x5A5A5A5A
-    stored [A_CORRUPT_BUF], r0
-    set r5, 1
+    stored [A_CORRUPT_BUF], 0x5A5A5A5A // no format at all
+    set r5, 0
+    set r2, 0
+tr_garbage:
     ptr r0, [A_CORRUPT_BUF]
     set r1, 128
-    call decode_bmp_native
-    cmp r0, 0
-    je tr_g1
-    set r5, 0
-tr_g1:
-    ptr r0, [A_CORRUPT_BUF]
-    set r1, 128
-    call decode_ppm_native
-    cmp r0, 0
-    je tr_g2
-    set r5, 0
-tr_g2:
-    ptr r0, [A_CORRUPT_BUF]
-    set r1, 128
-    call decode_qoi_native
-    cmp r0, 0
-    je tr_g3
-    set r5, 0
-tr_g3:
+    call a_decode
+    or r5, r0
+    inc r2
+    cmp r2, 4
+    jne tr_garbage
+    xor r5, 1
     set r0, T_COR_GARBAGE
     mov r1, r5
     call a_report
 
-    // 4h. Extreme BGRA clipping torture (load 1280x720 BMP32 first!)
+    // 4b. Damaged files
+    set r0, 0x200000
+    call a_guarded
+    store [A_GUARD], r0
+    set r0, 0x200000
+    call a_guarded
+    store [A_GUARD2], r0
+    set r0, 37
+    set r1, 23
+    call a_gen_walk
+    set r2, 0
+    set r6, T_FUZZ_LIST
+tr_fuzz:
+    call a_fuzz
+    mov r3, r0
+    mov r0, r6
+    set r1, A_OUT_BUF
+    call buf_append_str
+    set r0, S_FUZZ_OK
+    call buf_append_str
+    load r0, [A_FUZZ_OK]
+    call buf_append_uint
+    set r0, A_OUT_BUF
+    mov r1, r3
+    call a_report
+    mov r0, r6
+    call a_after
+    mov r6, r0
+    inc r2
+    cmp r2, 4
+    jne tr_fuzz
+
+    // 4c. The picture on screen survives files that cannot be opened
+    set r0, A_F_BADPNG             // a PNG signature and nothing behind it
+    ptr r1, [A_CORRUPT_BUF]
+    pokeq r1, 0x0A1A0A0D474E5089
+    set r2, 128
+    call a_save
+    set r0, A_F_GENPNG
+    call a_load
+    mov r5, r0
+    call compute_media_checksum
+    mov r6, r0
+    load r7, [M_DEC_TAG]
+    set r0, A_F_BADPNG
+    call a_load
+    xor r0, 1
+    and r5, r0
+    set r0, A_F_MISSING
+    call a_load
+    xor r0, 1
+    and r5, r0
+    call compute_media_checksum
+    set r1, 0
+    cmp r0, r6
+    jne tr_kept
+    load r0, [M_DEC_TAG]
+    cmp r0, r7
+    jne tr_kept
+    mov r1, r5
+tr_kept:
+    set r0, T_KEEP_MEDIA
+    call a_report
+
+    // 4d. Nothing is left behind, neither by files that open nor by files that do not
+    set r6, 80                     // the first 20 rounds are for whatever Windows sets up only once
+tr_leak:
+    cmp r6, 60
+    jne tr_leak_round
+    call a_usage
+    mov r4, r0
+    mov r5, r1
+tr_leak_round:
+    set r0, A_REF_FILES
+    call a_load
+    set r0, A_F_GENPNG
+    call a_load
+    set r0, A_F_BADPNG
+    call a_load
+    dec r6
+    jne tr_leak
+    set r0, T_LEAKS
+    call a_leak_report
+    set r0, A_VID_NIKE
+    set r1, PATH_ANSI
+    call str_copy
+    call a_file_exists
+    cmp r0, 1
+    je tr_leak_videos
+    set r0, T_LEAKS_VIDEO
+    jmp a_skip
+tr_leak_videos:
+    set r6, 15
+tr_video:
+    cmp r6, 10
+    jne tr_video_round
+    call a_device_refs
+    mov r7, r0                     // r7 = references before
+    call a_usage
+    mov r4, r0
+    mov r5, r1
+tr_video_round:
+    call media_load_file
+    call video_step_frame
+    call media_release
+    dec r6
+    jne tr_video
+    call a_device_refs
+    sub r0, r7
+    mul r0, 100                    // one texture left behind counts like many handles
+    sub r4, r0
+    set r0, T_LEAKS_VIDEO
+    jmp a_leak_report
+
+// ============================================================================
+// [5] RENDERER AGAINST SCALAR REFERENCE CODE
+// ============================================================================
+// The reference works pixel by pixel, straight from the definition of the view:
+//   - screen pixel x shows the picture if ceil(offset) <= x < floor(size * zoom + offset)
+//   - the first of them shows source position (x - offset) / zoom, each one after it 1 / zoom more
+//   - R = Y' + (V - 128) * a,  G = Y' + (U - 128) * b + (V - 128) * c,  B = Y' + (U - 128) * d with
+//     Y' = (Y - black) * gain; a, b, c, d in 1/256, every product rounded down, the sum clamped
+
+// a_yuv_numbers(r0 = M_YUV_SET): selects that conversion and its plain numbers for the reference
+a_yuv_numbers:
+    store [M_YUV_SET], r0
+    store [A_K_BLACK], 16
+    store [A_K_GAIN], 298
+    cmp r0, 1
+    je ayn_601
+    ja ayn_full
+    store [A_K_RV], 459            // BT.709
+    store [A_K_GU], -55
+    store [A_K_GV], -136
+    store [A_K_BU], 541
+    ret
+ayn_601:
+    store [A_K_RV], 409
+    store [A_K_GU], -100
+    store [A_K_GV], -208
+    store [A_K_BU], 516
+    ret
+ayn_full:
+    store [A_K_BLACK], 0
+    store [A_K_GAIN], 256
+    cmp r0, 3
+    je ayn_601_full
+    store [A_K_RV], 403
+    store [A_K_GU], -48
+    store [A_K_GV], -120
+    store [A_K_BU], 475
+    ret
+ayn_601_full:
+    store [A_K_RV], 359
+    store [A_K_GU], -88
+    store [A_K_GV], -183
+    store [A_K_BU], 454
+    ret
+
+// a_clamp_init(): the table that limits -2048..2047 to 0..255                 clobbers r0, r1, r2
+a_clamp_init:
+    set r0, -2048
+aci_value:
+    mov r1, r0
+    set r2, 0
+    cmp r1, r2
+    cmovl r1, r2
+    set r2, 255
+    cmp r1, r2
+    cmovg r1, r2
+    storeb [r0 + A_CLAMP0], r1
+    inc r0
+    cmp r0, 2048
+    jne aci_value
+    ret
+
+// a_chroma(r1 = U, r2 = V) -> r1, r2, r3 = what they add to red, green and blue        clobbers r0
+a_chroma:
+    sub r1, 128
+    sub r2, 128
+    load r3, [A_K_BU]
+    mul r3, r1
+    sar r3, 8
+    load r0, [A_K_GU]
+    mul r0, r1
+    sar r0, 8
+    load r1, [A_K_GV]
+    mul r1, r2
+    sar r1, 8
+    add r0, r1
+    load r1, [A_K_RV]
+    mul r1, r2
+    sar r1, 8
+    mov r2, r0
+    ret
+
+// a_luma_init(): luma part of every Y in A_LUMA                                   clobbers r0, r1, r2
+a_luma_init:
+    set r1, 0
+ali_value:
+    load r0, [A_K_BLACK]
+    mov r2, r1
+    sub r2, r0
+    load r0, [A_K_GAIN]
+    mul r2, r0
+    add r2, 128
+    sar r2, 8
+    store [r1*8 + A_LUMA], r2
+    inc r1
+    cmp r1, 256
+    jne ali_value
+    ret
+
+// a_yuv_check(r0 = M_YUV_SET): compares nv12_row with the reference for every Y, U and V; clears r7 if
+// they differ anywhere                                                 clobbers r0..r6, v0..v15
+a_yuv_check:
+    call a_yuv_numbers
+    call a_luma_init
+    call yuv_setup
+    set r0, 0
+ayc_y:
+    storeb [r0 + A_YUV_Y], r0      // one row with every Y
+    inc r0
+    cmp r0, 256
+    jne ayc_y
+    set r5, 0                      // r5 = V << 8 | U, the same in the whole row
+ayc_row:
+    set r0, 0x0001000100010001
+    mul r0, r5
+    set r1, A_YUV_UV
+    set r2, 32
+    fillq r1, r0, r2
+    ptr r0, [A_YUV_DST]
+    ptr r1, [A_YUV_Y]
+    ptr r2, [A_YUV_UV]
+    set r3, 256
+    call nv12_row
+    push r5
+    mov r1, r5
+    and r1, 255
+    mov r2, r5
+    shr r2, 8
+    call a_chroma
+    set r6, 0                      // r6 = Y
+ayc_px:
+    load r4, [r6*8 + A_LUMA]
+    lea r0, r4 + r1
+    loadb r0, [r0 + A_CLAMP0]
+    shl r0, 8
+    lea r5, r4 + r2
+    loadb r5, [r5 + A_CLAMP0]
+    or r0, r5
+    shl r0, 8
+    add r4, r3
+    loadb r4, [r4 + A_CLAMP0]
+    or r0, r4
+    or r0, 0xFF000000
+    loadd r5, [r6*4 + A_YUV_DST]
+    cmp r0, r5
+    jne ayc_differs
+    inc r6
+    cmp r6, 256
+    jne ayc_px
+    pop r5
+    inc r5
+    cmp r5, 65536
+    jne ayc_row
+    ret
+ayc_differs:
+    pop r5
+    set r7, 0
+    ret
+
+// a_map(r0 = offset, r1 = picture size, r2 = surface size, r3 = table in RAM): source column (or row)
+// for every column (row) of the surface, -1 = backdrop                                clobbers r0..r7
+a_map:
+    load r7, [V_ZOOM_FP]
+    lea r4, r0 + 65535
+    sar r4, 16
+    jns amp_end
+    set r4, 0
+amp_end:                           // r4 = first pixel of the picture
+    mov r5, r1
+    mul r5, r7
+    add r5, r0
+    sar r5, 16                     // r5 = the one behind its last
+    set r6, 0x100000000
+    udiv r6, r7                    // r6 = step
+    mov r7, r4
+    shl r7, 16
+    sub r7, r0
+    mul r7, r6
+    sar r7, 16                     // r7 = source position, 16.16
+    jns amp_start
+    set r7, 0
+amp_start:
+    dec r1
+amp_px:
+    set r0, -1
+    cmp r4, 0
+    jg amp_store                   // not there yet
+    cmp r5, 0
+    jle amp_store                  // already past it
+    mov r0, r7
+    shr r0, 16
+    cmp r0, r1
+    cmovg r0, r1
+    add r7, r6
+amp_store:
+    stored [r3], r0
+    add r3, 4
+    dec r4
+    dec r5
+    dec r2
+    jne amp_px
+    ret
+
+// a_source_px(r1 = x, r2 = y) -> r0 = that pixel of the current picture or video frame, by the
+// reference formula                                                              clobbers r1, r2, r3, r4
+a_source_px:
+    load r0, [M_VID_IS_NV12]
+    cmp r0, 0
+    jne asp_nv12
+    load r0, [M_IMG_W]
+    mul r2, r0
+    add r1, r2
+    load r0, [M_PIXELS]
+    peekd r0, r0 + r1*4
+    ret
+asp_nv12:
+    load r3, [M_NV12_STRIDE]
+    load r4, [M_NV12_Y_PTR]
+    add r4, r1
+    mov r0, r2
+    mul r0, r3
+    peekb r4, r4 + r0              // r4 = Y
+    push r4
+    shr r2, 1
+    mul r2, r3
+    load r4, [M_NV12_UV_PTR]
+    add r4, r2
+    and r1, -2
+    add r4, r1
+    peekb r1, r4
+    peekb r2, r4 + 1
+    call a_chroma
+    pop r4
+    load r4, [r4*8 + A_LUMA]
+    add r1, r4
+    loadb r0, [r1 + A_CLAMP0]
+    shl r0, 8
+    add r2, r4
+    loadb r2, [r2 + A_CLAMP0]
+    or r0, r2
+    shl r0, 8
+    add r3, r4
+    loadb r3, [r3 + A_CLAMP0]
+    or r0, r3
+    or r0, 0xFF000000
+    ret
+
+// a_view_ok() -> r0 = 1 if every pixel below the HUD is what the reference says     clobbers r1..r4
+a_view_ok:
+    push r5
+    push r6
+    push r7
+    load r0, [V_OX_FP]
+    load r1, [M_IMG_W]
+    load r2, [S_DIB_W]
+    set r3, A_COLS
+    call a_map
+    load r0, [V_OY_FP]
+    load r1, [M_IMG_H]
+    load r2, [S_DIB_H]
+    set r3, A_ROWS
+    call a_map
+    load r0, [M_VID_IS_NV12]
+    cmp r0, 0
+    je avo_start
+    load r0, [M_YUV_SET]
+    call a_yuv_numbers
+    call a_luma_init
+avo_start:
+    set r5, 0                      // r5 = y
+    load r0, [S_DIB_H]
+    cmp r0, V_HUD_H
+    jl avo_first
+    load r0, [S_SHOW_HUD]
+    cmp r0, 0
+    je avo_first
+    set r5, V_HUD_H
+avo_first:
+    load r7, [S_DIB_W]
+    mul r7, r5
+    load r0, [S_DIBBITS]
+    lea r7, r0 + r7*4              // r7 = pixel on the surface
+avo_row:
+    load r0, [S_DIB_H]
+    cmp r5, r0
+    jae avo_yes
+    set r6, 0                      // r6 = x
+avo_px:
+    set r0, BACKDROP
+    loadd r2, [r5*4 + A_ROWS]
+    cmp r2, 0xFFFFFFFF
+    je avo_compare
+    loadd r1, [r6*4 + A_COLS]
+    cmp r1, 0xFFFFFFFF
+    je avo_compare
+    call a_source_px
+avo_compare:
+    peekd r1, r7
+    cmp r0, r1
+    jne avo_no
+    add r7, 4
+    inc r6
+    load r0, [S_DIB_W]
+    cmp r6, r0
+    jne avo_px
+    inc r5
+    jmp avo_row
+avo_yes:
+    set r0, 1
+    jmp avo_done
+avo_no:
+    set r0, 0
+avo_done:
+    pop r7
+    pop r6
+    pop r5
+    ret
+
+// a_shot(r0 = zoom, r1, r2 = offset in whole pixels): renders that view; clears r5 if it is wrong
+a_shot:
+    store [V_ZOOM_FP], r0
+    shl r1, 16
+    store [V_OX_FP], r1
+    shl r2, 16
+    store [V_OY_FP], r2
+a_shot_again:                      // the view as it is
+    push r3
+    push r4
+    call render_frame
+    call a_view_ok
+    and r5, r0
+    pop r4
+    pop r3
+    ret
+
+// a_surface(r0 = w, r1 = h): window and surface of that size                      clobbers r0, r1, r2, r7
+a_surface:
+    store [S_WIN_W], r0
+    store [S_WIN_H], r1
+    jmp dib_ensure
+
+// a_random_view(r6 = number): a random part of A_NOISE as picture (even numbers) or video frame (odd
+// numbers), shown at a random zoom and place on a surface of random size. Surface, picture and chroma
+// plane end right before inaccessible memory. Clears r5 if a pixel is wrong or one in front of the
+// surface has changed                                                          clobbers r0..r4, r7
+a_random_view:
+    set r0, 300                    // the picture: up to 300 x 300, some only one pixel wide or high
+    call a_below
+    lea r3, r0 + 1                 // r3 = width
+    set r0, 300
+    call a_below
+    lea r4, r0 + 1                 // r4 = height
+    call a_rand
+    set r1, 1
+    and r0, 7
+    cmove r3, r1
+    cmp r0, 1
+    cmove r4, r1
+    store [M_IMG_W], r3
+    store [M_IMG_H], r4
+    mov r0, r6
+    and r0, 1
+    store [M_VID_IS_NV12], r0
+    jne arv_video
+    mov r1, r3
+    mul r1, r4
+    shl r1, 2
+    load r0, [A_GUARD]
+    sub r0, r1
+    sub r0, 64                     // the padding every pixel buffer has
+    store [M_PIXELS], r0
+    jmp arv_surface
+arv_video:
+    set r0, 40
+    call a_below
+    lea r1, r3 + r0 + 1
+    and r1, -2                     // at least the width, rounded up to whole chroma pairs
+    store [M_NV12_STRIDE], r1
+    lea r2, r4 + 1
+    shr r2, 1
+    mul r2, r1
+    load r0, [A_GUARD]
+    sub r0, r2
+    store [M_NV12_UV_PTR], r0
+    mov r2, r4
+    mul r2, r1
+    sub r0, r2
+    store [M_NV12_Y_PTR], r0
+    call a_rand
+    and r0, 3
+    call a_yuv_numbers
+arv_surface:
+    set r0, 400
+    call a_below
+    lea r1, r0 + 16                // r1 = its width
+    store [S_DIB_W], r1
+    set r0, 240
+    call a_below
+    lea r2, r0 + 16                // r2 = its height
+    store [S_DIB_H], r2
+    mul r2, r1
+    load r7, [A_GUARD2]
+    shl r2, 2
+    sub r7, r2                     // r7 = first pixel
+    store [S_DIBBITS], r7
+    set r0, 0x00C0FFEE             // a colour that no frame contains, 16 pixels in front included
+    vmovd v0, r0
+    vsplatd v0, v0
+    shr r2, 4
+    add r2, 4
+    lea r0, r7 - 64
+    vfill4 r0, v0, r2
+
+    call a_rand                    // zoom: 1:1, around half size, up to 16 times, or anything smaller
+    and r0, 3
+    set r2, 65536
+    cmp r0, 1
+    jb arv_zoom
+    je arv_half
+    cmp r0, 2
+    je arv_in
+    set r0, 65280
+    call a_below
+    lea r2, r0 + 256
+    jmp arv_zoom
+arv_half:
+    set r0, 32768
+    call a_below
+    lea r2, r0 + 16384
+    jmp arv_zoom
+arv_in:
+    set r0, 983041
+    call a_below
+    lea r2, r0 + 65536
+arv_zoom:
+    store [V_ZOOM_FP], r2
+    mov r0, r3                     // offset: from just out of sight to just out of sight
+    load r1, [S_DIB_W]
+    call arv_offset
+    store [V_OX_FP], r0
+    mov r0, r4
+    load r1, [S_DIB_H]
+    call arv_offset
+    store [V_OY_FP], r0
+
+    load r3, [S_HAS_SSSE3]
+    call a_rand
+    and r0, r3
+    and r0, 1
+    store [S_HAS_SSSE3], r0        // every other view without it
+    call a_shot_again
+    store [S_HAS_SSSE3], r3
+    set r0, 16
+arv_front:
+    sub r7, 4
+    peekd r1, r7
+    cmp r1, 0x00C0FFEE
+    jne arv_overrun
+    dec r0
+    jne arv_front
+    ret
+arv_overrun:
+    set r5, 0
+    ret
+
+arv_offset:                        // r0 = picture size, r1 = surface size, r2 = zoom -> r0 = offset, 16.16
+    push r3
+    mul r0, r2
+    mov r3, r0
+    neg r3
+    sub r3, 1310720                // 20 pixels
+    add r1, 40
+    shl r1, 16
+    add r0, r1
+    call a_below
+    add r3, r0
+    call a_rand
+    and r0, 1
+    jne arv_offset_done
+    and r3, -65536                 // half of them whole pixels, as while dragging
+arv_offset_done:
+    mov r0, r3
+    pop r3
+    ret
+
+test_surfaces:
+    prints S_SEC_SURF
+    call a_clamp_init
+    store [S_NOTICE], 0
+    store [S_SHOW_HUD], 0
+
+    // 5a. The colour conversion, completely
+    set r7, 1
+    set r0, 0
+    call a_yuv_check
+    set r0, 1
+    call a_yuv_check
+    set r0, 2
+    call a_yuv_check
+    set r0, 3
+    call a_yuv_check
+    set r0, T_YUV
+    mov r1, r7
+    call a_report
+
+    // 5b. Random views. The real surface and the media are put aside meanwhile
+    load r0, [S_DIBBITS]
+    push r0
+    load r0, [S_DIB_W]
+    push r0
+    load r0, [S_DIB_H]
+    push r0
+    set r0, MEDIA_STATE
+    set r1, A_MEDIA_COPY
+    set r2, MEDIA_STATE_LEN
+    blit r1, r0, r2
+    load r7, [A_GUARD]             // noise for the pictures
+    sub r7, 0x200000
+    set r6, 0x40000
+ts_noise:
+    call a_rand
+    pokeq r7, r0
+    add r7, 8
+    dec r6
+    jne ts_noise
+    set r5, 1                      // r5 = all right so far
+    set r6, 0
+ts_view:
+    call a_random_view
+    cmp r5, 1
+    jne ts_views_done              // r6 = number of the first wrong one
+    inc r6
+    cmp r6, A_VIEWS
+    jne ts_view
+ts_views_done:
+    set r0, A_MEDIA_COPY
+    set r1, MEDIA_STATE
+    set r2, MEDIA_STATE_LEN
+    blit r1, r0, r2
+    pop r0
+    store [S_DIB_H], r0
+    pop r0
+    store [S_DIB_W], r0
+    pop r0
+    store [S_DIBBITS], r0
+    set r0, T_VIEWS
+    mov r1, r5
+    call a_report
+
+    // 5c. BGRA at the limits
+    call media_release
     load r0, [A_BMP32_BUF]
     load r1, [A_BMP32_LEN]
     call decode_bmp_native
-    set r0, 0
-    store [S_SHOW_HUD], r0
-    set r0, 1280
-    set r1, 720
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-    call dib_ensure
-
-    // Offscreen left/right/top/bottom
-    set r0, 65536
-    store [V_ZOOM_FP], r0
-    set r0, -3276800000
-    store [V_OX_FP], r0
-    set r0, 0
-    store [V_OY_FP], r0
-    call render_frame
-    set r0, 3276800000
-    store [V_OX_FP], r0
-    call render_frame
-    set r0, 0
-    store [V_OX_FP], r0
-    set r0, -3276800000
-    store [V_OY_FP], r0
-    call render_frame
-    set r0, 3276800000
-    store [V_OY_FP], r0
-    call render_frame
-
-    // Min zoom, max zoom, odd pan at 1:1
-    set r0, 4096
-    store [V_ZOOM_FP], r0
-    set r0, 0
-    store [V_OX_FP], r0
-    store [V_OY_FP], r0
-    call render_frame
-    set r0, 1048576
-    store [V_ZOOM_FP], r0
-    call render_frame
-    set r0, 65536
-    store [V_ZOOM_FP], r0
-    set r0, -101
-    shl r0, 16
-    store [V_OX_FP], r0
-    set r0, -37
-    shl r0, 16
-    store [V_OY_FP], r0
-    call render_frame
-
-    // Odd DIBSection 1279x719 with HUD on & off
-    set r0, 1279
+    set r5, 1
+    call ts_limits
+    set r0, 1279                   // no multiple of anything, with and without HUD
     set r1, 719
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-    call dib_ensure
+    call a_surface
     call view_fit_window
-    set r0, 1
-    store [S_SHOW_HUD], r0
-    call render_frame
-    set r0, 0
-    store [S_SHOW_HUD], r0
-    call render_frame
-
-    // Tiny 16x16 DIBSection
-    set r0, 16
+    store [S_SHOW_HUD], 1
+    call a_shot_again
+    store [S_SHOW_HUD], 0
+    call a_shot_again
+    set r0, 16                     // smaller than the HUD
     set r1, 16
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-    call dib_ensure
+    call a_surface
     call view_fit_window
-    set r0, 1
-    store [S_SHOW_HUD], r0
-    call render_frame
-
+    store [S_SHOW_HUD], 1
+    call a_shot_again
+    store [S_SHOW_HUD], 0
     set r0, T_CLIP_BGRA
-    set r1, 1
+    mov r1, r5
     call a_report
 
-    // 4i. Capture deterministic BGRA render surface checksums (regression guard!)
-    prints S_SEC_SURF
+    // 5d. Surfaces that have looked the same since the first version
     set r0, 1280
     set r1, 720
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-    call dib_ensure
-    set r0, 0
-    store [S_SHOW_HUD], r0
-
-    // 1:1 native
+    call a_surface
     call view_zoom_100
     call render_frame
     call a_surf_fnv
     mov r1, r0
     set r0, T_SURF_1TO1
-    call a_print_surf_chk
-
-    // Fit (with HUD off -> deterministic)
+    set r2, 0xD5E73212B11580B5
+    call a_check_sum
     call view_fit_window
     call render_frame
     call a_surf_fnv
     mov r1, r0
     set r0, T_SURF_FIT
-    call a_print_surf_chk
-
-    // Zoom 4x
+    set r2, 0xD5E73212B11580B5
+    call a_check_sum
     set r0, 262144
-    store [V_ZOOM_FP], r0
-    set r0, -100
-    shl r0, 16
-    store [V_OX_FP], r0
-    set r0, -50
-    shl r0, 16
-    store [V_OY_FP], r0
-    call render_frame
+    set r1, -100
+    set r2, -50
+    call a_shot
     call a_surf_fnv
     mov r1, r0
     set r0, T_SURF_Z4X
-    call a_print_surf_chk
-
-    // Odd pan 1:1
+    set r2, 0x0EF7231DE4D9B605
+    call a_check_sum
     set r0, 65536
-    store [V_ZOOM_FP], r0
-    set r0, -101
-    shl r0, 16
-    store [V_OX_FP], r0
-    set r0, -37
-    shl r0, 16
-    store [V_OY_FP], r0
-    call render_frame
+    set r1, -101
+    set r2, -37
+    call a_shot
     call a_surf_fnv
     mov r1, r0
     set r0, T_SURF_ODD
-    call a_print_surf_chk
-
-    // Completely offscreen
-    set r0, -3276800000
-    store [V_OX_FP], r0
-    set r0, 0
-    store [V_OY_FP], r0
-    call render_frame
+    set r2, 0xE7B49FC6D4F563C5
+    call a_check_sum
+    set r0, 65536
+    set r1, -50000
+    set r2, 0
+    call a_shot
     call a_surf_fnv
     mov r1, r0
     set r0, T_SURF_OFF
-    call a_print_surf_chk
-
-    // HUD translucent SSE2 bar + text (force stable FPS_TENTHS = 600 for deterministic hash!)
+    set r2, 0xC1B55FAE9D1AC325
+    call a_check_sum
+    set r0, A_HUD_FILE             // the HUD: with fixed numbers and a fixed file name
+    set r1, PATH_ANSI
+    call str_copy
     call view_zoom_100
-    set r0, 600
-    store [S_FPS_TENTHS], r0
-    set r0, 0
-    store [S_DECODE_US], r0
-    set r0, 1
-    store [S_SHOW_HUD], r0
+    store [S_FPS_TENTHS], 600
+    store [S_DECODE_US], 0
+    store [S_SHOW_HUD], 1
     call render_frame
+    store [S_SHOW_HUD], 0
     call a_surf_fnv
     mov r1, r0
     set r0, T_SURF_HUD
-    call a_print_surf_chk
+    set r2, 0x775FEBA28275E9E3
+    call a_check_sum
 
-    // 4j. NV12 extreme clipping torture (if 4K video available)
+    // 5e. The same with a video. What its frames look like only the reference can tell
     load r0, [A_VID_OK]
     cmp r0, 1
-    jne tr_done
+    jne ts_no_video
     set r0, A_VID_SPACE
     set r1, PATH_ANSI
     call str_copy
     call media_load_file
-    cmp r0, 1
-    jne tr_done
-
-    set r0, 0
-    store [S_SHOW_HUD], r0
-    set r0, 1280
-    set r1, 720
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-    call dib_ensure
-
-    // NV12 1:1 odd pan
-    set r0, 65536
-    store [V_ZOOM_FP], r0
-    set r0, -101
-    shl r0, 16
-    store [V_OX_FP], r0
-    set r0, -37
-    shl r0, 16
-    store [V_OY_FP], r0
-    call render_frame
-    call a_surf_fnv
-    mov r1, r0
-    set r0, T_SURF_NV_1TO1
-    call a_print_surf_chk
-
-    // NV12 Fit
-    call view_fit_window
-    call render_frame
-    call a_surf_fnv
-    mov r1, r0
-    set r0, T_SURF_NV_FIT
-    call a_print_surf_chk
-
-    // NV12 Offscreen + Min/Max zoom + odd 1279x719
-    set r0, -3276800000
-    store [V_OX_FP], r0
-    call render_frame
+    mov r5, r0
+    call ts_limits
     set r0, 1279
     set r1, 719
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-    call dib_ensure
+    call a_surface
     set r0, 65536
-    store [V_ZOOM_FP], r0
-    set r0, -33
-    shl r0, 16
-    store [V_OX_FP], r0
-    set r0, -17
-    shl r0, 16
-    store [V_OY_FP], r0
-    call render_frame
+    set r1, -33
+    set r2, -17
+    call a_shot
     set r0, 262144
-    store [V_ZOOM_FP], r0
-    call render_frame
-
+    set r1, -33
+    set r2, -17
+    call a_shot
     set r0, T_CLIP_NV12
-    set r1, 1
+    mov r1, r5
     call a_report
+    set r0, 1280
+    set r1, 720
+    call a_surface
+    set r5, 1
+    set r0, 65536
+    set r1, -101
+    set r2, -37
+    call a_shot
+    set r0, T_SURF_NV_1TO1
+    call ts_video_sum
+    call view_fit_window
+    set r5, 1
+    call a_shot_again
+    set r0, T_SURF_NV_FIT
+ts_video_sum:                      // reports the checksum, passed if r5 = 1
+    set r1, A_OUT_BUF
+    call buf_append_str
+    push r1
+    call a_surf_fnv
+    pop r1
+    call a_buf_hex64
+    set r0, A_OUT_BUF
+    mov r1, r5
+    jmp a_report
+ts_no_video:
+    set r0, T_CLIP_NV12
+    jmp a_skip
 
-tr_done:
-    ret
+ts_limits:                         // 1280 x 720: out of sight on every side, smallest and largest zoom
+    set r0, 1280
+    set r1, 720
+    call a_surface
+    set r0, 65536
+    set r1, -50000
+    set r2, 0
+    call a_shot
+    set r0, 65536
+    set r1, 50000
+    set r2, 0
+    call a_shot
+    set r0, 65536
+    set r1, 0
+    set r2, -50000
+    call a_shot
+    set r0, 65536
+    set r1, 0
+    set r2, 50000
+    call a_shot
+    set r0, 4096
+    set r1, 0
+    set r2, 0
+    call a_shot
+    set r0, 1048576
+    set r1, 0
+    set r2, 0
+    call a_shot
+    set r0, 65536
+    set r1, -101
+    set r2, -37
+    jmp a_shot
 
 // ============================================================================
-// [6] HARDWARE PERFORMANCE BENCHMARKS (rdtsc + QPC)
+// [6] STONE-PATCH
+// ============================================================================
+const PF_SIZE = 5000000                // so big that find has to read it in several pieces
+
+data PF_MARK  = "Stone cuts pieces"    // stands at 1,048,570: across the end of the first one
+
+data PC_FIND  = " find \0 53746F6E652063757473\0Match #1 at 0x000FFFFA (1048570)\nTotal matches: 1\n"
+data PC_DUMP  = " dump \0 0xFFFF8 24\0000FFFF8: 00 00 53 74 6F 6E 65 20  63 75 74 73 20 70 69 65 |..Stone cuts pie|\n00100008: 63 65 73 00 00 00 00 00                          |ces.....|\n"
+data PC_WRITE = " patch \0 4999999 FF\0Patched 1 bytes at 0x4C4B3F\n"
+data PC_END   = " patch \0 5000000 AA\0Error"
+data PC_FAR   = " patch \0 0xFFFFFFFFFFFFFFFE AABB\0Error"
+
+// a_patch(r3 = command, a list: verb, arguments, expected output, r4 = expected exit code)
+//   -> r0 = 1 if stone-patch.exe answers like that                                clobbers r1, r2
+a_patch:
+    push r5
+    push r6
+    set r1, A_CMD_BUF
+    set r0, A_PATCH_EXE
+    call buf_append_str
+    mov r0, r3
+    call buf_append_str
+    set r0, A_F_PATCH
+    call a_append_path
+    mov r0, r3
+    call a_after
+    call buf_append_str
+    call a_after
+    mov r5, r0                     // r5 = expected output
+    call a_run
+    mov r6, r0
+    set r0, A_CAP
+    mov r1, r5
+    call a_contains
+    set r1, 0
+    cmp r6, r4
+    cmove r1, r0
+    mov r0, r1
+    pop r6
+    pop r5
+    ret
+
+// a_patch_file_ok() -> r0 = 1 if the file on disk is what r7 points to              clobbers r1, r2, r5, r6
+a_patch_file_ok:
+    set r0, A_F_PATCH
+    set r1, PATH_ANSI
+    call a_join_path
+    call read_entire_file
+    mov r5, r0                     // r5 = the file
+    mov r6, r1
+    set r0, 0
+    cmp r6, PF_SIZE
+    jne apf_done
+    set r2, 0
+apf_qword:
+    peekq r0, r5 + r2
+    peekq r1, r7 + r2
+    add r2, 8
+    xor r0, r1
+    jne apf_differs
+    cmp r2, PF_SIZE
+    jne apf_qword
+    set r0, 1
+    jmp apf_done
+apf_differs:
+    set r0, 0
+apf_done:
+    push r0
+    mov r0, r5
+    call win_free
+    pop r0
+    ret
+
+test_patcher:
+    prints S_SEC_PATCH
+    set r0, A_PATCH_EXE
+    call a_file_exists
+    cmp r0, 1
+    je tp_start
+    set r0, T_PAT_FIND
+    jmp a_skip
+tp_start:
+    set r0, PF_SIZE
+    call win_alloc
+    mov r7, r0                     // r7 = the file as it should be
+    ptr r1, [PF_MARK]
+    add r0, 1048570
+    set r2, PF_MARK_len
+    vcopy4 r0, r1, r2
+    set r0, A_F_PATCH
+    mov r1, r7
+    set r2, PF_SIZE
+    call a_save
+    set r4, 0
+    set r3, PC_FIND
+    call a_patch
+    mov r1, r0
+    set r0, T_PAT_FIND
+    call a_report
+    set r3, PC_DUMP
+    call a_patch
+    mov r1, r0
+    set r0, T_PAT_DUMP
+    call a_report
+
+    set r3, PC_WRITE
+    call a_patch
+    mov r3, r0
+    pokeb r7 + PF_SIZE - 1, 0xFF
+    call a_patch_file_ok
+    and r3, r0
+    set r0, T_PAT_WRITE
+    mov r1, r3
+    call a_report
+
+    set r4, 1                      // these two must fail
+    set r3, PC_END
+    call a_patch
+    push r0
+    set r3, PC_FAR
+    call a_patch
+    pop r3
+    and r3, r0
+    call a_patch_file_ok
+    and r3, r0
+    set r0, T_PAT_RANGE
+    mov r1, r3
+    call a_report
+    mov r0, r7
+    call win_free
+    set r0, A_F_PATCH
+    jmp a_delete
+
+// ============================================================================
+// [7] HARDWARE PERFORMANCE BENCHMARKS (rdtsc + QPC)
 // ============================================================================
 a_t_start:
     call qpc_now
@@ -2758,12 +4936,10 @@ a_t_start:
     store [A_T_START_TSC], r0
     ret
 
-a_t_end:
-    // returns r1 = total_us, r2 = total_tsc
-    rdtsc r0
-    load r2, [A_T_START_TSC]
-    sub r0, r2
-    mov r2, r0
+a_t_end:                           // -> r1 = microseconds, r2 = time stamp counts    clobbers r0
+    rdtsc r2
+    load r0, [A_T_START_TSC]
+    sub r2, r0
     call qpc_now
     load r1, [A_T_START_QPC]
     sub r0, r1
@@ -2771,297 +4947,137 @@ a_t_end:
     mov r1, r0
     ret
 
+// a_bench(r0 = name, r3 = rounds since a_t_start): stops the clock and prints the line
+a_bench:
+    push r0
+    call a_t_end
+    pop r0
+    store [A_CUR_ITERS], r3
+    jmp a_print_bench
+
 run_benchmarks:
     prints S_SEC_BENCH
     prints S_BENCH_HDR
     prints S_BENCH_SEP
+    call media_release             // a video left open would be drawn instead of the pictures
+    store [A_CUR_PX], 921600       // 1280 x 720
+    store [A_CUR_BYTES], 3686400
+    store [S_SHOW_HUD], 0
 
-    // Common 720p geometry
-    set r0, 921600
-    store [A_CUR_PX], r0
-    set r0, 3686400
-    store [A_CUR_BYTES], r0
-
-    // 1. BMP24_DECODE_720P (30 iters)
-    set r0, 30
-    store [A_CUR_ITERS], r0
+    // 1. to 4. The native decoders, from memory
     load r0, [A_BMP24_BUF]
     load r1, [A_BMP24_LEN]
     call decode_bmp_native
+    set r3, 30
+    mov r4, r3
     call a_t_start
-    set r4, 0
-bm_b24:
-    cmp r4, 30
-    jge bm_b24_d
+bm_bmp24:
     load r0, [A_BMP24_BUF]
     load r1, [A_BMP24_LEN]
     call decode_bmp_native
-    inc r4
-    jmp bm_b24
-bm_b24_d:
-    call a_t_end
+    dec r4
+    jne bm_bmp24
     set r0, B_BMP24
-    call a_print_bench
-
-    // 2. BMP32_DECODE_720P (40 iters)
-    set r0, 40
-    store [A_CUR_ITERS], r0
+    call a_bench
+    set r3, 40
+    mov r4, r3
     call a_t_start
-    set r4, 0
-bm_b32:
-    cmp r4, 40
-    jge bm_b32_d
+bm_bmp32:
     load r0, [A_BMP32_BUF]
     load r1, [A_BMP32_LEN]
     call decode_bmp_native
-    inc r4
-    jmp bm_b32
-bm_b32_d:
-    call a_t_end
+    dec r4
+    jne bm_bmp32
     set r0, B_BMP32
-    call a_print_bench
-
-    // 3. PPM_DECODE_720P (30 iters)
-    set r0, 30
-    store [A_CUR_ITERS], r0
+    call a_bench
+    set r3, 30
+    mov r4, r3
     call a_t_start
-    set r4, 0
 bm_ppm:
-    cmp r4, 30
-    jge bm_ppm_d
     load r0, [A_PPM_BUF]
     load r1, [A_PPM_LEN]
     call decode_ppm_native
-    inc r4
-    jmp bm_ppm
-bm_ppm_d:
-    call a_t_end
+    dec r4
+    jne bm_ppm
     set r0, B_PPM
-    call a_print_bench
-
-    // 4. QOI_DECODE_720P (20 iters)
-    set r0, 20
-    store [A_CUR_ITERS], r0
+    call a_bench
+    set r3, 20
+    mov r4, r3
     call a_t_start
-    set r4, 0
 bm_qoi:
-    cmp r4, 20
-    jge bm_qoi_d
     load r0, [A_QOI_BUF]
     load r1, [A_QOI_LEN]
     call decode_qoi_native
-    inc r4
-    jmp bm_qoi
-bm_qoi_d:
-    call a_t_end
+    dec r4
+    jne bm_qoi
     set r0, B_QOI
-    call a_print_bench
+    call a_bench
 
-    // 5. WIC_PNG_DECODE_720P (5 iters)
+    // 5. and 6. Windows' own decoders, from the disk
+    set r5, A_F_PNG
+    set r6, B_WIC_PNG
     load r0, [A_HAS_PNG]
-    cmp r0, 1
-    jne bm_skip_png
-    set r0, A_F_PNG
-    set r1, PATH_ANSI
-    call a_join_path
-    call decode_wic
-    set r0, 5
-    store [A_CUR_ITERS], r0
-    call a_t_start
-    set r4, 0
-bm_png:
-    cmp r4, 5
-    jge bm_png_d
-    call decode_wic
-    inc r4
-    jmp bm_png
-bm_png_d:
-    call a_t_end
-    set r0, B_WIC_PNG
-    call a_print_bench
-bm_skip_png:
-
-    // 6. WIC_JPG_DECODE_720P (5 iters)
+    call bm_wic
+    set r5, A_F_JPG
+    set r6, B_WIC_JPG
     load r0, [A_HAS_JPG]
-    cmp r0, 1
-    jne bm_skip_jpg
-    set r0, A_F_JPG
-    set r1, PATH_ANSI
-    call a_join_path
-    call decode_wic
-    set r0, 5
-    store [A_CUR_ITERS], r0
-    call a_t_start
-    set r4, 0
-bm_jpg:
-    cmp r4, 5
-    jge bm_jpg_d
-    call decode_wic
-    inc r4
-    jmp bm_jpg
-bm_jpg_d:
-    call a_t_end
-    set r0, B_WIC_JPG
-    call a_print_bench
-bm_skip_jpg:
+    call bm_wic
 
-    // Setup 1280x720 DIBSection for render benchmarks
+    // 7. to 11. Drawing on a 1280 x 720 surface
     set r0, 1280
     set r1, 720
-    store [S_WIN_W], r0
-    store [S_WIN_H], r1
-    call dib_ensure
-    call video_close
+    call a_surface
     load r0, [A_BMP32_BUF]
     load r1, [A_BMP32_LEN]
     call decode_bmp_native
-    set r0, 0
-    store [S_SHOW_HUD], r0
-
-    // 7. SSE2_VFILL4_720P (200 iters)
-    set r0, 200
-    store [A_CUR_ITERS], r0
-    set r0, 0xFF14161A
+    set r0, BACKDROP
     vmovd v0, r0
     vsplatd v0, v0
     load r6, [S_DIBBITS]
-    set r7, 230400                 // 921600 / 4
+    set r7, 230400
     vfill4 r6, v0, r7
+    set r3, 200
+    mov r4, r3
     call a_t_start
-    set r4, 0
-bm_vf:
-    cmp r4, 200
-    jge bm_vf_d
+bm_fill:
     vfill4 r6, v0, r7
-    inc r4
-    jmp bm_vf
-bm_vf_d:
-    call a_t_end
+    dec r4
+    jne bm_fill
     set r0, B_VFILL4
-    call a_print_bench
-
-    // 8. RENDER_BGRA_1TO1_720P (120 iters, HUD off)
+    call a_bench
     call view_zoom_100
-    call render_frame
-    call render_frame
-    set r0, 120
-    store [A_CUR_ITERS], r0
-    call a_t_start
-    set r4, 0
-bm_r1:
-    cmp r4, 120
-    jge bm_r1_d
-    call render_frame
-    inc r4
-    jmp bm_r1
-bm_r1_d:
-    call a_t_end
     set r0, B_REN_1TO1
-    call a_print_bench
-
-    // 9. RENDER_BGRA_FIT_720P (100 iters, HUD off, ~65% zoom? Set explicit 50000 = 76% fit below HUD)
-    set r0, 1
-    store [S_SHOW_HUD], r0
+    set r3, 120
+    call bm_frames
+    store [S_SHOW_HUD], 1          // fitted into the window below the HUD: 96%
     call view_fit_window
-    set r0, 0
-    store [S_SHOW_HUD], r0
-    call render_frame
-    call render_frame
-    set r0, 100
-    store [A_CUR_ITERS], r0
-    call a_t_start
-    set r4, 0
-bm_rf:
-    cmp r4, 100
-    jge bm_rf_d
-    call render_frame
-    inc r4
-    jmp bm_rf
-bm_rf_d:
-    call a_t_end
+    store [S_SHOW_HUD], 0
     set r0, B_REN_FIT
-    call a_print_bench
-
-    // 10. RENDER_BGRA_ZOOM4X_720P (120 iters, row-cache!)
-    set r0, 262144                 // 400% zoom
-    store [V_ZOOM_FP], r0
-    set r0, -100
-    shl r0, 16
-    store [V_OX_FP], r0
-    set r0, -50
-    shl r0, 16
-    store [V_OY_FP], r0
-    call render_frame
-    call render_frame
-    set r0, 120
-    store [A_CUR_ITERS], r0
-    call a_t_start
-    set r4, 0
-bm_rz:
-    cmp r4, 120
-    jge bm_rz_d
-    call render_frame
-    inc r4
-    jmp bm_rz
-bm_rz_d:
-    call a_t_end
+    set r3, 100
+    call bm_frames
+    store [V_ZOOM_FP], 262144
+    store [V_OX_FP], -6553600
+    store [V_OY_FP], -3276800
     set r0, B_REN_Z4X
-    call a_print_bench
-
-    // 11. RENDER_HUD_SSE2_BAR (isolated delta = HUD ON - HUD OFF over 120 iters!)
-    call view_zoom_100
-    set r0, 0
-    store [S_SHOW_HUD], r0
-    call render_frame
+    set r3, 120
+    call bm_frames
+    store [A_CUR_PX], 35840        // 1280 x 28
+    store [A_CUR_BYTES], 143360
+    set r3, 1200
+    mov r4, r3
     call a_t_start
-    set r4, 0
-bm_ho:
-    cmp r4, 120
-    jge bm_ho_d
-    call render_frame
-    inc r4
-    jmp bm_ho
-bm_ho_d:
-    call a_t_end
-    store [A_HUD_BASE_US], r1
-    store [A_HUD_BASE_TSC], r2
-
-    set r0, 1
-    store [S_SHOW_HUD], r0
-    call render_frame
-    call a_t_start
-    set r4, 0
-bm_hn:
-    cmp r4, 120
-    jge bm_hn_d
-    call render_frame
-    inc r4
-    jmp bm_hn
-bm_hn_d:
-    call a_t_end
-    load r3, [A_HUD_BASE_US]
-    sub r1, r3
-    cmp r1, 1
-    jge bm_hd_ok
-    set r1, 1
-bm_hd_ok:
-    load r3, [A_HUD_BASE_TSC]
-    sub r2, r3
-    cmp r2, 1
-    jge bm_ht_ok
-    set r2, 1
-bm_ht_ok:
-    // HUD bar = 1280 * 28 = 35,840 px = 143,360 bytes
-    set r0, 35840
-    store [A_CUR_PX], r0
-    set r0, 143360
-    store [A_CUR_BYTES], r0
-    set r0, 120
-    store [A_CUR_ITERS], r0
+bm_hud:
+    push r3
+    push r4
+    call draw_hud
+    pop r4
+    pop r3
+    dec r4
+    jne bm_hud
     set r0, B_REN_HUD
-    call a_print_bench
+    call a_bench
 
-    // 12-14. GPU NV12 4K Video Benchmarks
+    // 12. to 15. 4K video: 4096 x 1716 pixels of 1.5 bytes
     load r0, [A_VID_OK]
     cmp r0, 1
     jne bm_done
@@ -3071,87 +5087,84 @@ bm_ht_ok:
     call media_load_file
     cmp r0, 1
     jne bm_done
-
-    // 12. VID_4K_GPU_DECODE_STEP (30 frames, 4096x1716 = 7,028,736 px, NV12 = 10,543,104 bytes)
-    set r0, 7028736
-    store [A_CUR_PX], r0
-    set r0, 10543104
-    store [A_CUR_BYTES], r0
-    set r0, 30
-    store [A_CUR_ITERS], r0
+    store [A_CUR_PX], 7028736
+    store [A_CUR_BYTES], 10543104
+    set r3, 30                     // as fast as the graphics card can deliver
+    mov r4, r3
     call a_t_start
-    set r4, 0
-bm_vs:
-    cmp r4, 30
-    jge bm_vs_d
+bm_step:
     call video_step_frame
-    cmp r0, 1
-    jne bm_vs_d
-    inc r4
-    jmp bm_vs
-bm_vs_d:
-    store [A_CUR_ITERS], r4
-    call a_t_end
+    dec r4
+    jne bm_step
     set r0, B_VID_STEP
+    call a_bench
+    set r4, 30                     // as while playing: the card works while the program waits
+    set r5, 0                      // r5, r6 = time spent in the steps alone
+    set r6, 0
+bm_paced:
+    set r0, 20
+    load r1, [FP_SLEEP]
+    callwin r1
+    call a_t_start
+    call video_step_frame
+    call a_t_end
+    add r5, r1
+    add r6, r2
+    dec r4
+    jne bm_paced
+    store [A_CUR_ITERS], 30
+    set r0, B_VID_PACED
+    mov r1, r5
+    mov r2, r6
     call a_print_bench
-
-    // 13. RENDER_NV12_4K_FIT (1280x720 surface, HUD off, 60 iters)
-    set r0, 921600
-    store [A_CUR_PX], r0
-    set r0, 3686400
-    store [A_CUR_BYTES], r0
-    set r0, 0
-    store [S_SHOW_HUD], r0
+    store [A_CUR_PX], 921600
+    store [A_CUR_BYTES], 3686400
     call view_fit_window
-    call render_frame
-    call render_frame
-    set r0, 60
-    store [A_CUR_ITERS], r0
-    call a_t_start
-    set r4, 0
-bm_nvf:
-    cmp r4, 60
-    jge bm_nvf_d
-    call render_frame
-    inc r4
-    jmp bm_nvf
-bm_nvf_d:
-    call a_t_end
     set r0, B_REN_NV_FIT
-    call a_print_bench
-
-    // 14. RENDER_NV12_4K_1TO1 (1280x720 native crop, HUD off, 60 iters)
+    set r3, 60
+    call bm_frames
     call view_zoom_100
-    call render_frame
-    call render_frame
-    set r0, 60
-    store [A_CUR_ITERS], r0
-    call a_t_start
-    set r4, 0
-bm_nv1:
-    cmp r4, 60
-    jge bm_nv1_d
-    call render_frame
-    inc r4
-    jmp bm_nv1
-bm_nv1_d:
-    call a_t_end
     set r0, B_REN_NV_1TO1
-    call a_print_bench
+    set r3, 60
+bm_frames:                         // r0 = name, r3 = frames: renders the current view that often
+    push r0
+    call render_frame
+    call render_frame
+    mov r4, r3
+    call a_t_start
+bm_frame:
+    call render_frame
+    dec r4
+    jne bm_frame
+    pop r0
+    jmp a_bench
 
+bm_wic:                            // r0 = 1 if the file r5 is there, r6 = name of the benchmark
+    cmp r0, 1
+    jne bm_done
+    mov r0, r5
+    set r1, PATH_ANSI
+    call a_join_path
+    call decode_wic
+    set r3, 5
+    mov r4, r3
+    call a_t_start
+bm_wic_file:
+    call decode_wic
+    dec r4
+    jne bm_wic_file
+    mov r0, r6
+    jmp a_bench
 bm_done:
     ret
 
 // ============================================================================
 // MAIN ENTRY POINT
 // ============================================================================
-audit_parse_cli:
-    set r0, 0
-    store [A_GEN_ONLY], r0
+audit_parse_cli:                   // -> A_GEN_ONLY, A_SCRATCH_DIR
     set r0, A_DOT
     set r1, A_SCRATCH_DIR
     call str_copy
-
     sys 6
     set r1, CLI_TMP
     call a_next_tok                // skip argv[0]
@@ -3163,52 +5176,105 @@ audit_parse_cli:
     set r0, CLI_TMP
     set r1, A_GEN_FLAG
     call a_str_eq
+    store [A_GEN_ONLY], r0
     cmp r0, 1
-    je apc_gen
     pop r0
+    jne apc_dir
+    set r1, CLI_TMP
+    call a_next_tok
+    cmp r2, 0
+    je apc_done
+apc_dir:
+    set r0, S_ERR_DIR
+    cmp r2, 200                    // the longest that leaves room for every path and command line
+    ja audit_stop
     set r0, CLI_TMP
     set r1, A_SCRATCH_DIR
     call str_copy
-    ret
-apc_gen:
-    pop r0
-    set r1, 1
-    store [A_GEN_ONLY], r1
-    set r1, A_SCRATCH_DIR
-    call a_next_tok
 apc_done:
     ret
 
-audit_main:
+// a_crashed(r0 = EXCEPTION_POINTERS*) -> r0 = 0: Windows goes on as if nobody had asked
+// Windows calls this for every exception. If the audit's own code caused it, a test has failed: say
+// so, and end with a total like any other run. (What happens inside Windows may be solved there.)
+a_crashed:
+    peekq r4, r0                   // EXCEPTION_RECORD
+    peekd r5, r4                   // code
+    peekq r6, r4 + 16              // address
+    fnptr r1, audit_start
+    sub r6, r1
+    fnptr r2, audit_end
+    sub r2, r1
+    cmp r6, r2
+    jae acr_ignore
+    set r1, A_OUT_BUF
+    set r0, T_CRASHED
+    call buf_append_str
+    mov r0, r5
+    call a_buf_hex64
+    set r0, T_CRASHED_AT
+    call buf_append_str
+    mov r0, r6
+    call a_buf_hex64
+    set r0, T_CRASHED_IN
+    call buf_append_str
+    set r0, A_OUT_BUF
+    set r1, 0
+    call a_report
+    call a_total
+    set r0, 1
+    sys 0
+acr_ignore:
     set r0, 0
-    store [A_PASS], r0
-    store [A_FAIL], r0
+    ret
+
+a_total:                           // TOTAL: .. PASS, .. FAIL                        clobbers r0
+    prints S_SUM_LINE
+    load r0, [A_PASS]
+    printn r0
+    prints S_SUM_PASS
+    load r0, [A_FAIL]
+    printn r0
+    prints S_SUM_FAIL
+    load r0, [A_SKIP]
+    cmp r0, 0
+    je atl_end
+    prints S_SUM_COMMA
+    printn r0
+    prints S_SUM_SKIP
+atl_end:
+    prints S_SUM_END
+    ret
+
+audit_stop:                        // r0 = why
+    prints r0
+    halt 1
+
+audit_main:
+    store [A_SEED], 0x5354304E455F5631
     call qpc_init
-    call yuv_lut_init
-    call win32_init_core
+    call render_init
     call audit_parse_cli
-
-    // Load KERNEL32 extra procs for self-host subprocess check
-    ptr r0, [DLL_KERNEL32]
-    sys 9
-    store [A_K32_MOD], r0
-    set r1, A_FN_CREATEPROC
+    call win32_init_core
+    mov r5, r0
+    set r0, DLL_KERNEL32
+    set r1, FNS_AUDIT
     set r2, A_FP_CREATEPROC
-    call load_proc
-    load r0, [A_K32_MOD]
-    set r1, A_FN_WAITOBJ
-    set r2, A_FP_WAITOBJ
-    call load_proc
-    load r0, [A_K32_MOD]
-    set r1, A_FN_GETEXIT
-    set r2, A_FP_GETEXIT
-    call load_proc
-    load r0, [A_K32_MOD]
-    set r1, A_FN_DELFILE
-    set r2, A_FP_DELFILE
-    call load_proc
+    call load_procs
+    and r5, r0
+    set r0, S_ERR_API
+    cmp r5, 1
+    jne audit_stop
+    set r0, A_F_OUT                // can anything be written there?
+    ptr r1, [A_DOT]
+    set r2, 1
+    call a_save
+    mov r1, r0
+    set r0, S_ERR_WRITE
+    cmp r1, 1
+    jne audit_stop
 
-    // Handle --gen-only mode (emits audit_ref_24.bmp into scratch_dir for WIC PNG/JPG conversion)
+    // --gen-only: just audit_ref_24.bmp, for another program to convert to PNG and JPEG
     load r0, [A_GEN_ONLY]
     cmp r0, 1
     jne am_full
@@ -3218,52 +5284,55 @@ audit_main:
     set r0, 1280
     set r1, 720
     call a_encode_bmp24
-    set r0, A_F_BMP24
-    set r1, A_PATH_BUF
-    call a_join_path
-    set r0, A_PATH_BUF
+    set r0, A_REF_FILES
     load r1, [A_ENC_BUF]
     load r2, [A_ENC_LEN]
-    call a_write_file
+    call a_save
     prints S_GEN_DONE
     prints A_PATH_BUF
     putc '\n'
+    set r0, A_F_OUT
+    call a_delete
     halt 0
 
 am_full:
     prints S_BANNER
-    call test_isa_v12
-    call test_self_host
+    cbwrap r1, a_crashed
+    set r0, 0
+    load r7, [A_FP_ONCRASH]
+    callwin r7
+    call test_isa
+    call test_loops
+    call test_compiler
     call test_decoders
     call test_resilience
+    call test_surfaces
+    call test_patcher
     call run_benchmarks
 
-    // Summary
-    prints S_SUM_LINE
-    load r0, [A_PASS]
-    printn r0
-    prints S_SUM_PASS
-    load r0, [A_FAIL]
-    printn r0
-    prints S_SUM_FAIL
-
-    // Clean up buffers & COM
-    call video_close
+    call a_total
+    call media_release
     call dib_destroy
-    load r0, [A_BMP24_BUF]
-    call win_free
-    load r0, [A_BMP32_BUF]
-    call win_free
-    load r0, [A_PPM_BUF]
-    call win_free
-    load r0, [A_QOI_BUF]
-    call win_free
-    load r0, [M_PIXELS]
-    call win_free
-
+    set r5, A_REF_FILES            // the tests leave nothing behind
+am_tidy:
+    mov r0, r5
+    call a_delete
+    mov r0, r5
+    call a_after
+    mov r5, r0
+    loadb r0, [r5]
+    cmp r0, 0
+    jne am_tidy
+    set r0, A_F_OUT
+    call a_delete
+    set r0, A_F_BADPNG
+    call a_delete
+    set r0, A_F_GENPNG
+    call a_delete
     load r0, [A_FAIL]
     cmp r0, 0
-    je am_exit0
+    je am_passed
     halt 1
-am_exit0:
+am_passed:
     halt 0
+audit_end:
